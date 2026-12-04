@@ -1,0 +1,376 @@
+// Package rclone wraps the rclone CLI. Gokupper never implements its own cloud client.
+package rclone
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"path"
+	"strings"
+	"time"
+
+	"gokupper/internal/sysutil"
+)
+
+var ErrNotFound = errors.New("rclone: not found")
+
+// IsNotFound reports whether err means the remote object or directory is absent.
+func IsNotFound(err error) bool { return errors.Is(err, ErrNotFound) }
+
+type Client struct {
+	Bin        string
+	Remote     string // "name:" or ":local:" etc.
+	Base       string // path prefix inside the remote
+	ConfigFile string
+	Extra      []string
+	Retries    int
+	Backoff    time.Duration
+}
+
+func New(remote, base, cfgFile string, extra []string) *Client {
+	return &Client{Bin: "rclone", Remote: remote, Base: base, ConfigFile: cfgFile, Extra: extra, Retries: 2, Backoff: 5 * time.Second}
+}
+
+// NormalizeRemote makes "name" -> "name:".
+func NormalizeRemote(r string) string {
+	if r != "" && !strings.Contains(r, ":") {
+		return r + ":"
+	}
+	return r
+}
+
+// Full builds remote:base/rel.
+func (c *Client) Full(rel string) string {
+	r := NormalizeRemote(c.Remote)
+	p := path.Join(c.Base, rel)
+	if p == "." {
+		p = ""
+	}
+	if strings.HasSuffix(r, ":") || p == "" {
+		return r + p
+	}
+	return r + "/" + p
+}
+
+// base assembles every rclone argument list: user extra flags first, then the
+// optional --config, then the subcommand and its arguments.
+func (c *Client) base(sub ...string) []string {
+	a := append([]string{}, c.Extra...)
+	if c.ConfigFile != "" {
+		a = append(a, "--config", c.ConfigFile)
+	}
+	a = append(a, sub...)
+	return a
+}
+
+type CmdError struct {
+	Args   string
+	Code   int
+	Stderr string
+}
+
+func (e *CmdError) Error() string {
+	return fmt.Sprintf("rclone %s: exit %d: %s", e.Args, e.Code, strings.TrimSpace(e.Stderr))
+}
+
+func (c *Client) run(ctx context.Context, stdin io.Reader, stdout io.Writer, sub ...string) error {
+	args := c.base(sub...)
+	cmd := exec.CommandContext(ctx, c.Bin, args...)
+	cmd.Stdin = stdin
+	errb := sysutil.NewLimitedBuffer(4096)
+	cmd.Stderr = errb
+	var out bytes.Buffer
+	if stdout != nil {
+		cmd.Stdout = stdout
+	} else {
+		cmd.Stdout = &out
+	}
+	err := cmd.Run()
+	if err != nil {
+		code := -1
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		}
+		if code == 3 || code == 4 || strings.Contains(errb.String(), "directory not found") || strings.Contains(errb.String(), "object not found") {
+			return ErrNotFound
+		}
+		return &CmdError{Args: sub[0], Code: code, Stderr: errb.String()}
+	}
+	return nil
+}
+
+// out runs rclone and captures stdout.
+func (c *Client) out(ctx context.Context, sub ...string) ([]byte, error) {
+	args := c.base(sub...)
+	cmd := exec.CommandContext(ctx, c.Bin, args...)
+	var out bytes.Buffer
+	errb := sysutil.NewLimitedBuffer(4096)
+	cmd.Stdout = &out
+	cmd.Stderr = errb
+	if err := cmd.Run(); err != nil {
+		code := -1
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		}
+		if code == 3 || code == 4 || strings.Contains(errb.String(), "directory not found") || strings.Contains(errb.String(), "object not found") {
+			return nil, ErrNotFound
+		}
+		return nil, &CmdError{Args: sub[0], Code: code, Stderr: errb.String()}
+	}
+	return out.Bytes(), nil
+}
+
+// retry runs fn with exponential backoff (not for streaming uploads).
+func (c *Client) retry(ctx context.Context, fn func() error) error {
+	var err error
+	d := c.Backoff
+	for i := 0; i <= c.Retries; i++ {
+		err = fn()
+		if err == nil || errors.Is(err, ErrNotFound) || ctx.Err() != nil {
+			return err
+		}
+		if i < c.Retries {
+			select {
+			case <-time.After(d):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			d *= 2
+		}
+	}
+	return err
+}
+
+// Version checks rclone availability.
+func (c *Client) Version(ctx context.Context) (string, error) {
+	b, err := c.out(ctx, "version")
+	if err != nil {
+		return "", err
+	}
+	line, _, _ := strings.Cut(string(b), "\n")
+	return strings.TrimSpace(line), nil
+}
+
+// RcatCmd prepares `rclone rcat` for a streaming upload. Caller owns the process lifecycle.
+func (c *Client) RcatCmd(ctx context.Context, rel string) (*exec.Cmd, io.WriteCloser, *sysutil.LimitedBuffer, error) {
+	args := c.base(append([]string{"rcat"}, c.Full(rel))...)
+	cmd := exec.CommandContext(ctx, c.Bin, args...)
+	errb := sysutil.NewLimitedBuffer(4096)
+	cmd.Stderr = errb
+	w, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return cmd, w, errb, nil
+}
+
+// PutBytes uploads small content (JSON documents) with retries.
+func (c *Client) PutBytes(ctx context.Context, rel string, data []byte) error {
+	return c.retry(ctx, func() error {
+		return c.run(ctx, bytes.NewReader(data), nil, append([]string{"rcat"}, c.Full(rel))...)
+	})
+}
+
+// Cat streams a remote object to w.
+func (c *Client) Cat(ctx context.Context, rel string, w io.Writer) error {
+	return c.run(ctx, nil, w, "cat", c.Full(rel))
+}
+
+// GetBytes downloads a small object.
+func (c *Client) GetBytes(ctx context.Context, rel string) ([]byte, error) {
+	var buf bytes.Buffer
+	err := c.retry(ctx, func() error { buf.Reset(); return c.Cat(ctx, rel, &buf) })
+	return buf.Bytes(), err
+}
+
+type Entry struct {
+	Path    string `json:"Path"`
+	Name    string `json:"Name"`
+	Size    int64  `json:"Size"`
+	IsDir   bool   `json:"IsDir"`
+	ModTime string `json:"ModTime"`
+}
+
+// List lists rel (non-recursive unless recursive).
+func (c *Client) List(ctx context.Context, rel string, recursive bool) ([]Entry, error) {
+	args := []string{"lsjson"}
+	if recursive {
+		args = append(args, "-R")
+	}
+	args = append(args, c.Full(rel))
+	var ents []Entry
+	err := c.retry(ctx, func() error {
+		b, err := c.out(ctx, args...)
+		if err != nil {
+			return err
+		}
+		ents = nil
+		return json.Unmarshal(b, &ents)
+	})
+	return ents, err
+}
+
+// Stat returns a single object entry.
+func (c *Client) Stat(ctx context.Context, rel string) (*Entry, error) {
+	dir, name := path.Split(rel)
+	ents, err := c.List(ctx, dir, false)
+	if err != nil {
+		return nil, err
+	}
+	for i := range ents {
+		if ents[i].Name == name {
+			return &ents[i], nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// Sha256 asks the backend for a SHA-256. supported=false if the backend lacks it.
+func (c *Client) Sha256(ctx context.Context, rel string) (sum string, supported bool, err error) {
+	b, err := c.out(ctx, "hashsum", "sha256", c.Full(rel))
+	if err != nil {
+		var ce *CmdError
+		if errors.As(err, &ce) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	f := strings.Fields(string(b))
+	if len(f) < 1 || len(f[0]) != 64 {
+		return "", false, nil // backend printed blank/unsupported hash
+	}
+	return strings.ToLower(f[0]), true, nil
+}
+
+func (c *Client) DeleteFile(ctx context.Context, rel string) error {
+	err := c.retry(ctx, func() error { _, e := c.out(ctx, "deletefile", c.Full(rel)); return e })
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// Purge removes a directory and its content.
+func (c *Client) Purge(ctx context.Context, rel string) error {
+	if rel == "" || rel == "." || rel == "/" {
+		return errors.New("refusing to purge repository root")
+	}
+	err := c.retry(ctx, func() error { _, e := c.out(ctx, "purge", c.Full(rel)); return e })
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+func (c *Client) Mkdir(ctx context.Context, rel string) error {
+	_, err := c.out(ctx, "mkdir", c.Full(rel))
+	return err
+}
+
+// About is the remote capacity. Unknown values are nil, never 0 and never -1.
+//
+// rclone emits -1 for every value a backend cannot report (local, crypt over a
+// backend without quota, many S3 endpoints). Those sentinels are dropped:
+// a negative Total/Used always means "unknown", and a negative Free is only
+// meaningful when the backend reported a real Total - Google Drive reports
+// total > 0 with negative free when the account is genuinely over quota, and
+// that case is preserved as a negative Free.
+type About struct {
+	Total *int64 `json:"total"`
+	Used  *int64 `json:"used"`
+	Free  *int64 `json:"free"`
+}
+
+// About queries `rclone about --json`. Returns (nil, nil) if the backend does not support it.
+func (c *Client) About(ctx context.Context) (*About, error) {
+	b, err := c.out(ctx, "about", "--json", NormalizeRemote(c.Remote))
+	if err != nil {
+		var ce *CmdError
+		if errors.As(err, &ce) && (strings.Contains(ce.Stderr, "doesn't support about") || strings.Contains(ce.Stderr, "not supported")) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var a About
+	if err := json.Unmarshal(b, &a); err != nil {
+		return nil, err
+	}
+	if a.Total != nil && *a.Total < 0 {
+		a.Total = nil
+	}
+	if a.Used != nil && *a.Used < 0 {
+		a.Used = nil
+	}
+	// Negative free is a synthetic "-1 unknown" sentinel unless the backend
+	// reported a real total, where it means "over quota".
+	if a.Total == nil && a.Free != nil && *a.Free < 0 {
+		a.Free = nil
+	}
+	return &a, nil
+}
+
+// Size returns the byte size of rel only (Gokupper archives, not the whole remote).
+func (c *Client) Size(ctx context.Context, rel string) (count, bytesTotal int64, err error) {
+	b, err := c.out(ctx, "size", "--json", c.Full(rel))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	var r struct{ Count, Bytes int64 }
+	if err := json.Unmarshal(b, &r); err != nil {
+		return 0, 0, err
+	}
+	return r.Count, r.Bytes, nil
+}
+
+// ListRemotes returns configured remotes ("name:").
+func (c *Client) ListRemotes(ctx context.Context) ([]string, error) {
+	b, err := c.out(ctx, "listremotes")
+	if err != nil {
+		return nil, err
+	}
+	var r []string
+	for _, l := range strings.Split(string(b), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			r = append(r, l)
+		}
+	}
+	return r, nil
+}
+
+// RemoteType returns the backend type of the configured remote ("crypt", "s3", ...).
+// For connection-string remotes (":local:") the type is parsed from the string.
+func (c *Client) RemoteType(ctx context.Context) (string, error) {
+	r := NormalizeRemote(c.Remote)
+	if strings.HasPrefix(r, ":") {
+		t, _, _ := strings.Cut(strings.TrimPrefix(r, ":"), ":")
+		t, _, _ = strings.Cut(t, ",")
+		return t, nil
+	}
+	name := strings.TrimSuffix(strings.SplitN(r, ":", 2)[0], ":")
+	b, err := c.out(ctx, "config", "dump")
+	if err != nil {
+		return "", err
+	}
+	var dump map[string]map[string]string
+	if err := json.Unmarshal(b, &dump); err != nil {
+		return "", err
+	}
+	sec, ok := dump[name]
+	if !ok {
+		return "", fmt.Errorf("rclone remote %q is not configured", name)
+	}
+	t := sec["type"]
+	if t == "alias" || t == "chunker" || t == "union" {
+		return "alias:" + t, nil
+	}
+	return t, nil
+}

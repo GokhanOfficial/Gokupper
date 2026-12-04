@@ -1,0 +1,138 @@
+name: Build and release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rclone sqlite3
+      - name: Privacy gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Generic leak checks only: personal home paths, personal mail domains and
+          # local state files that must never be committed. Deliberately no
+          # project-specific names here.
+          if git ls-files --error-unmatch config.json rclone.conf 2>/dev/null; then
+            echo "config.json / rclone.conf must not be tracked" >&2
+            exit 1
+          fi
+          pat='(/root/|/home/[A-Za-z0-9_.-]+/)[A-Za-z0-9_.-]+|@(gmail|outlook|hotmail|yahoo|proton|yandex)\.[A-Za-z]+'
+          if git grep -nIiE "$pat" -- . ':!.github/workflows/build.yml'; then
+            echo "private paths or addresses found in tracked files" >&2
+            exit 1
+          fi
+      - name: Vet and test
+        run: make vet test-race
+      - name: Cross-check arm64 build
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null .
+      - name: Build and package Linux binaries
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            if ! [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              printf 'Use a release tag such as v1.0.0.\n' >&2
+              exit 1
+            fi
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="dev-${GITHUB_SHA:0:12}"
+          fi
+          VERSION="$version" UPDATE_REPO="$GITHUB_REPOSITORY" make dist
+          # amd64 runs on this runner; the arm64 binary cannot, so assert its
+          # architecture and static linkage instead of executing it.
+          test "$(dist/gokupper-linux-amd64 version)" = "gokupper $version"
+          case "$(file -b dist/gokupper-linux-arm64)" in
+            *"ARM aarch64"*"statically linked"*) ;;
+            *) echo "arm64 binary is not a static aarch64 build" >&2; exit 1 ;;
+          esac
+          VERSION="$version" UPDATE_REPO="$GITHUB_REPOSITORY" make build
+          test "$(./gokupper version)" = "gokupper $version"
+          rm -f ./gokupper
+
+          epoch="$(git show -s --format=%ct HEAD)"
+          for arch in amd64 arm64; do
+            stage="$RUNNER_TEMP/gokupper-$arch"
+            install -d -m 0755 "$stage"
+            install -m 0755 "dist/gokupper-linux-$arch" "$stage/gokupper"
+            install -m 0755 install.sh uninstall.sh "$stage/"
+            install -m 0644 config.example.json gokupper.service gokupper.timer \
+              gokupper-update.service gokupper-update.timer "$stage/"
+            tar --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+              -C "$stage" -czf "dist/gokupper-linux-$arch.tar.gz" \
+              gokupper install.sh uninstall.sh config.example.json \
+              gokupper.service gokupper.timer gokupper-update.service gokupper-update.timer
+          done
+          cd dist
+          sha256sum gokupper-linux-{amd64,arm64}{,.tar.gz} > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gokupper-linux
+          path: |
+            dist/gokupper-linux-amd64
+            dist/gokupper-linux-arm64
+            dist/gokupper-linux-amd64.tar.gz
+            dist/gokupper-linux-arm64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: release-${{ github.ref }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gokupper-linux
+          path: dist
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          if draft="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$draft" != false ]]; then
+              printf 'A draft already exists for %s. Review it before rerunning.\n' "$GITHUB_REF_NAME" >&2
+              exit 1
+            fi
+            existing="$RUNNER_TEMP/existing-release"
+            gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$existing" \
+              --pattern 'gokupper-linux-*' --pattern SHA256SUMS
+            cmp dist/SHA256SUMS "$existing/SHA256SUMS"
+            (cd "$existing" && sha256sum --check SHA256SUMS)
+            printf 'Release %s already contains these assets.\n' "$GITHUB_REF_NAME"
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+              dist/gokupper-linux-{amd64,arm64}{,.tar.gz} dist/SHA256SUMS
+          fi

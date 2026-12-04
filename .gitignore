@@ -1,0 +1,8 @@
+# Local runtime state - never commit secrets
+/config.json
+/rclone.conf
+/.env
+
+# Build output
+/dist/
+/gokupper

@@ -1,0 +1,474 @@
+package restore
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"gokupper/internal/dbs"
+	"gokupper/internal/dockerx"
+	"gokupper/internal/model"
+	"gokupper/internal/rclone"
+	"gokupper/internal/repo"
+	"gokupper/internal/stream"
+	"gokupper/internal/sysutil"
+)
+
+var inventoryRules = Rules{Exact: []string{"inventory.json", "containers.json", "volumes.json", "networks.json", "images.json"}}
+
+func (e *Engine) restoreInventory(ctx context.Context, r model.SourceResult) error {
+	stage := filepath.Join(e.Home, "state", "restored-docker-inventory")
+	if err := e.extractVerified(ctx, r, inventoryRules, stage); err != nil {
+		return err
+	}
+	e.pf("restored Docker inventory: %s\n", stage)
+	return nil
+}
+
+// loadInventory reads the backed-up container and dependency metadata.
+func (e *Engine) loadInventory(ctx context.Context, rec *model.ArchiveRecord) error {
+	f, err := e.fetch(ctx, rec)
+	if err != nil {
+		return err
+	}
+	defer f.Remove()
+	if _, err := ValidateArchive(f.Name(), inventoryRules); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(e.Tmp.Dir, "inv")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	files, err := ExtractEntries(f.Name(), dir, "inventory.json", "containers.json")
+	if err != nil {
+		return err
+	}
+	var doc invDoc
+	b, err := os.ReadFile(files["inventory.json"])
+	if err != nil {
+		return fmt.Errorf("read inventory.json: %w", err)
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return fmt.Errorf("parse inventory.json: %w", err)
+	}
+	b, err = os.ReadFile(files["containers.json"])
+	if err != nil {
+		return fmt.Errorf("read containers.json: %w", err)
+	}
+	e.conts, err = dockerx.ParseContainers(ctx, b, nil)
+	if err != nil {
+		return fmt.Errorf("parse containers.json: %w", err)
+	}
+	e.inv = &doc
+	return nil
+}
+
+// rebase maps an absolute path recorded on the backed-up host into the restore
+// root, so a drill under --root /tmp/drill finds /tmp/drill/srv/apps/foo where
+// the original host had /srv/apps/foo.
+func (e *Engine) rebase(path string) string {
+	if path == "" || e.opts.Root == "" || e.opts.Root == "/" {
+		return path
+	}
+	return filepath.Join(e.opts.Root, stream.CleanRel(path))
+}
+
+// composeCommand renders the equivalent shell command for a container's project,
+// with every path rebased, so the operator can repeat it verbatim.
+func (e *Engine) composeCommand(name string) string {
+	for _, c := range e.conts {
+		if c.Name != name || c.ComposeProject == "" {
+			continue
+		}
+		args := []string{"docker", "compose", "-p", c.ComposeProject, "--project-directory", e.rebase(c.ComposeDir)}
+		for _, f := range c.ComposeFiles {
+			args = append(args, "-f", e.rebase(f))
+		}
+		args = append(args, "up", "-d")
+		if c.ComposeService != "" {
+			args = append(args, c.ComposeService)
+		}
+		return strings.Join(args, " ")
+	}
+	return "docker start " + name
+}
+
+// createDocker recreates compose projects (create, not start) so networks and named volumes get
+// the right names. Standalone volumes are created when their archives are restored.
+func (e *Engine) createDocker(ctx context.Context) error {
+	if e.inv == nil || e.opts.SourceID != "" {
+		return nil
+	}
+	type proj struct {
+		dir   string
+		files []string
+	}
+	projects := map[string]*proj{}
+	for _, c := range e.conts {
+		if c.ComposeProject == "" {
+			e.manual = append(e.manual, fmt.Sprintf("container %s (image %s) was not created by Docker Compose; recreate it manually (inventory is in the set's recovery/docker-inventory archive)", c.Name, c.Image))
+			continue
+		}
+		if projects[c.ComposeProject] == nil {
+			projects[c.ComposeProject] = &proj{dir: e.rebase(c.ComposeDir), files: nil}
+			for _, f := range c.ComposeFiles {
+				projects[c.ComposeProject].files = append(projects[c.ComposeProject].files, e.rebase(f))
+			}
+		}
+	}
+	names := make([]string, 0, len(projects))
+	for n := range projects {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var failures []error
+	for _, n := range names {
+		p := projects[n]
+		args := []string{"compose", "-p", n, "--project-directory", p.dir}
+		for _, f := range p.files {
+			args = append(args, "-f", f)
+		}
+		args = append(args, "create", "--no-recreate")
+		e.pf("[docker] compose create %s\n", n)
+		if _, err := e.D.Run(ctx, args...); err != nil {
+			failures = append(failures, fmt.Errorf("compose project %s could not be created: %w", n, err))
+			e.manual = append(e.manual, fmt.Sprintf("compose project %s: run `docker compose -p %s --project-directory %s create` after fixing the error above", n, n, p.dir))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (e *Engine) health(ctx context.Context, name string) error {
+	deadline := time.Now().Add(time.Duration(e.Cfg.Restore.HealthTimeoutSeconds) * time.Second)
+	for time.Now().Before(deadline) {
+		out, err := e.D.Run(ctx, "inspect", "-f", "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}", name)
+		if err == nil {
+			p := strings.Split(strings.TrimSpace(string(out)), "|")
+			if p[0] == "true" && (len(p) < 2 || p[1] == "" || p[1] == "healthy") {
+				return nil
+			}
+		}
+		select {
+		case <-time.After(2 * time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return fmt.Errorf("container %s not running/healthy within %ds", name, e.Cfg.Restore.HealthTimeoutSeconds)
+}
+
+// startDatabases starts DB containers after any Redis datasets have been restored.
+func (e *Engine) startDatabases(ctx context.Context, rs []model.SourceResult) error {
+	seen := map[string]bool{}
+	var failures []error
+	for _, r := range rs {
+		c := r.Source.Container
+		if seen[c] || c == "" {
+			continue
+		}
+		seen[c] = true
+		if _, err := e.D.Run(ctx, "start", c); err != nil {
+			failures = append(failures, fmt.Errorf("cannot start database container %s: %w", c, err))
+			e.manual = append(e.manual, fmt.Sprintf("database container %s did not start; start it with `%s`, then re-run the database restore", c, e.composeCommand(c)))
+			continue
+		}
+		if err := e.health(ctx, c); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (e *Engine) instanceFor(ctx context.Context, r model.SourceResult) (*dbs.Instance, error) {
+	out, err := e.D.Run(ctx, "inspect", r.Source.Container)
+	if err != nil {
+		return nil, fmt.Errorf("container %s does not exist on this host: %w", r.Source.Container, err)
+	}
+	cs, err := dockerx.ParseContainers(ctx, out, nil)
+	if err != nil || len(cs) != 1 {
+		return nil, errors.New("cannot inspect container")
+	}
+	c := &cs[0]
+	return &dbs.Instance{C: c, Kind: r.Source.DBType, DataDirs: dbs.DataDirsFor(c, r.Source.DBType)}, nil
+}
+
+func (e *Engine) restoreDB(ctx context.Context, r model.SourceResult) error {
+	in, err := e.instanceFor(ctx, r)
+	if err != nil {
+		return err
+	}
+	a := dbs.AdapterFor(in.Kind)
+	env := &dbs.Env{D: e.D, Cfg: e.Cfg}
+	if in.Kind != dbs.Redis && in.Kind != dbs.Valkey {
+		deadline := time.Now().Add(time.Duration(e.Cfg.Restore.HealthTimeoutSeconds) * time.Second)
+		for {
+			in2, _ := e.instanceFor(ctx, r)
+			if in2 != nil {
+				in = in2
+			}
+			if err = a.Probe(ctx, env, in); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("database not ready/accessible: %w", err)
+			}
+			select {
+			case <-time.After(3 * time.Second):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	if in.Kind == dbs.Postgres {
+		if err := dbs.CheckPGVersion(r.Source.Meta["major"], in.Major); err != nil {
+			return err
+		}
+	}
+	f, err := e.fetch(ctx, r.Archive)
+	if err != nil {
+		return err
+	}
+	defer f.Remove()
+	entry := a.DumpEntry()
+	if r.Source.Kind == model.KindPostgresGlobals || r.Source.Kind == model.KindMySQLUsers {
+		entry = a.GlobalsEntry()
+	}
+	if _, err := ValidateArchive(f.Name(), Rules{Exact: []string{"meta.json", entry}}); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(e.Tmp.Dir, "db")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	files, err := ExtractEntries(f.Name(), dir, entry)
+	if err != nil || files[entry] == "" {
+		return fmt.Errorf("dump entry missing: %v", err)
+	}
+	rd, err := os.Open(files[entry])
+	if err != nil {
+		return err
+	}
+	defer rd.Close()
+	// Loading a dump into a live server is not atomic: journal the destructive
+	// phase first so an interrupted run is never reported as a clean one.
+	alreadyMarked, err := e.recordExtraction(r.Source.ID, true)
+	if err != nil {
+		return err
+	}
+	switch r.Source.Kind {
+	case model.KindPostgresGlobals, model.KindMySQLUsers:
+		if err := a.RestoreGlobals(ctx, env, in, rd); err != nil {
+			return err
+		}
+	default:
+		if err := a.RestoreDB(ctx, env, in, dbs.DBInfo{Name: r.Source.DBName, Owner: r.Source.Meta["owner"]}, rd); err != nil {
+			return err
+		}
+	}
+	if !alreadyMarked {
+		_, _ = e.recordExtraction(r.Source.ID, false)
+	}
+	return nil
+}
+
+// startApps starts the remaining containers (running at backup time) in dependency order.
+func (e *Engine) startApps(ctx context.Context, databases []model.SourceResult) error {
+	if e.inv == nil || e.opts.SourceID != "" {
+		return nil
+	}
+	dbNames := map[string]bool{}
+	for _, r := range databases {
+		dbNames[r.Source.Container] = true
+	}
+	var want []string
+	for _, c := range e.conts {
+		if c.Running && c.ComposeProject != "" && !dbNames[c.Name] {
+			want = append(want, c.Name)
+		}
+	}
+	deps := map[string][]string{}
+	for _, d := range e.inv.Deps {
+		deps[d.From] = append(deps[d.From], d.To)
+	}
+	for _, n := range topo(want, deps) {
+		if _, err := e.D.Run(ctx, "start", n); err != nil {
+			e.manual = append(e.manual, fmt.Sprintf("application container %s did not start; start it with `%s`", n, e.composeCommand(n)))
+			return fmt.Errorf("cannot start %s: %w", n, err)
+		}
+		if err := e.health(ctx, n); err != nil {
+			return err
+		}
+		e.pf("[start] %s healthy\n", n)
+	}
+	return nil
+}
+
+// topo orders names so that dependencies come first (cycles are broken deterministically).
+func topo(names []string, deps map[string][]string) []string {
+	sort.Strings(names)
+	in := map[string]bool{}
+	for _, n := range names {
+		in[n] = true
+	}
+	var out []string
+	state := map[string]int{}
+	var visit func(string)
+	visit = func(n string) {
+		if state[n] != 0 {
+			return
+		}
+		state[n] = 1
+		ds := append([]string{}, deps[n]...)
+		sort.Strings(ds)
+		for _, d := range ds {
+			if in[d] {
+				visit(d)
+			}
+		}
+		state[n] = 2
+		out = append(out, n)
+	}
+	for _, n := range names {
+		visit(n)
+	}
+	return out
+}
+
+// restoreConfig stages Gokupper's settings and systemd units without replacing the active config.
+func (e *Engine) restoreConfig(ctx context.Context, r model.SourceResult) error {
+	f, err := e.fetch(ctx, r.Archive)
+	if err != nil {
+		return err
+	}
+	defer f.Remove()
+	members, err := ValidateArchive(f.Name(), Rules{Exact: []string{"config.json"}, Prefixes: []string{"systemd"}})
+	if err != nil {
+		return fmt.Errorf("config archive rejected: %w", err)
+	}
+	dir, err := os.MkdirTemp(e.Tmp.Dir, "cfg")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	files, err := ExtractEntries(f.Name(), dir, "config.json")
+	if err != nil {
+		return err
+	}
+	p := files["config.json"]
+	if p == "" {
+		return errors.New("config.json missing from config archive")
+	}
+	if members > 1 {
+		stage := filepath.Join(e.Home, "state", "restored-systemd")
+		if err := os.MkdirAll(stage, 0o700); err != nil {
+			return err
+		}
+		if err := e.tarExtract(r.Source.ID, f.Name(), stage, "--exclude=config.json"); err != nil {
+			return err
+		}
+		e.manual = append(e.manual, "systemd units were extracted to "+stage+"; install with install.sh (re-run) then `gokupper apply-config`")
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	dst := filepath.Join(e.Home, "config.json")
+	_, err = os.Lstat(dst)
+	switch {
+	case err == nil:
+		dst += ".restored"
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	if err := sysutil.WriteFileAtomic(dst, data, 0o600); err != nil {
+		return err
+	}
+	e.pf("restored config: %s\n", dst)
+	if strings.HasSuffix(dst, ".restored") {
+		e.manual = append(e.manual, "a config.json already exists; the backed-up one was written to "+dst)
+	}
+	return nil
+}
+
+// ---- repository discovery without local config ----
+
+// Discover finds the Gokupper repository. If several candidates exist the user must choose
+// (interactive prompt) or pass --remote; the wrong target is never picked automatically.
+func Discover(ctx context.Context, base *rclone.Client, remote, path string, in io.Reader, interactive bool, out io.Writer) (*rclone.Client, error) {
+	var remotes []string
+	if remote != "" {
+		remotes = []string{rclone.NormalizeRemote(remote)}
+	} else {
+		var err error
+		if remotes, err = base.ListRemotes(ctx); err != nil {
+			return nil, fmt.Errorf("cannot list rclone remotes (is rclone configured?): %w", err)
+		}
+	}
+	paths := []string{"gokupper"}
+	if path != "" {
+		paths = []string{path}
+	}
+	type cand struct{ remote, path string }
+	var cands []cand
+	for _, rm := range remotes {
+		for _, p := range paths {
+			c := *base
+			c.Remote, c.Base = rm, p
+			probe := []string{p}
+			if path == "" {
+				if ents, err := c.List(ctx, "", false); err == nil {
+					for _, en := range ents {
+						if en.IsDir && en.Name != "sets" && en.Name != "partial" {
+							probe = append(probe, p+"/"+en.Name)
+						}
+					}
+				}
+			}
+			for _, pp := range probe {
+				cc := *base
+				cc.Remote, cc.Base = rm, pp
+				if _, err := cc.Stat(ctx, repo.LatestName); err == nil {
+					cands = append(cands, cand{rm, pp})
+				} else if _, err := cc.List(ctx, repo.SetsDir, false); err == nil {
+					cands = append(cands, cand{rm, pp})
+				}
+			}
+		}
+	}
+	switch len(cands) {
+	case 0:
+		return nil, errors.New("no Gokupper repository found; check the rclone config or pass --remote/--path")
+	case 1:
+	default:
+		if !interactive {
+			var l []string
+			for _, c := range cands {
+				l = append(l, c.remote+c.path)
+			}
+			return nil, fmt.Errorf("multiple Gokupper repositories found (%s); choose one with --remote (and --path)", strings.Join(l, ", "))
+		}
+		for i, c := range cands {
+			fmt.Fprintf(out, "  %d) %s%s\n", i+1, c.remote, c.path)
+		}
+		fmt.Fprint(out, "choose repository number: ")
+		line, _ := bufio.NewReader(in).ReadString('\n')
+		var n int
+		if _, err := fmt.Sscanf(strings.TrimSpace(line), "%d", &n); err != nil || n < 1 || n > len(cands) {
+			return nil, errors.New("invalid selection")
+		}
+		cands = cands[n-1 : n]
+	}
+	c := *base
+	c.Remote, c.Base = cands[0].remote, cands[0].path
+	return &c, nil
+}

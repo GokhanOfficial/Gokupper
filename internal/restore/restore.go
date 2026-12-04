@@ -1,0 +1,941 @@
+package restore
+
+import (
+	"bufio"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"gokupper/internal/backup"
+	"gokupper/internal/config"
+	"gokupper/internal/dockerx"
+	"gokupper/internal/model"
+	"gokupper/internal/rclone"
+	"gokupper/internal/repo"
+	"gokupper/internal/status"
+	"gokupper/internal/stream"
+	"gokupper/internal/sysutil"
+)
+
+type Options struct {
+	DryRun      bool
+	Resume      bool
+	SetID       string
+	SourceID    string
+	Yes         bool
+	InstallDeps bool
+	FilesOnly   bool   // skip all Docker phases
+	Overwrite   bool   // replace existing files (default: existing files are kept)
+	Root        string // extraction root for file archives (default "/")
+}
+
+type Engine struct {
+	Cfg     *config.Config
+	Home    string
+	Version string
+	RC      *rclone.Client
+	Repo    *repo.Repo
+	D       *dockerx.Docker
+	Log     *sysutil.Logger
+	Tmp     *sysutil.Tmp
+	Status  *status.Tracker
+	Out     io.Writer
+
+	man        *model.Manifest
+	cs         *repo.Checksums
+	base       string
+	opts       Options
+	done       map[string]bool
+	extracting map[string]bool
+	manual     []string
+	warnings   []string
+	inv        *invDoc
+	conts      []dockerx.Container
+}
+
+type invDoc struct {
+	Sources []model.Source                         `json:"sources"`
+	Deps    []struct{ From, To, Kind, Why string } `json:"dependencies"`
+}
+
+type restoreState struct {
+	SetID      string   `json:"set_id"`
+	Target     string   `json:"target"`
+	Done       []string `json:"done"`
+	Extracting []string `json:"extracting,omitempty"`
+}
+
+// pf writes progress to the console and to the log file. Both destinations are
+// optional: a read-only dry run runs without a logger and without a tmp dir.
+func (e *Engine) pf(f string, a ...any) {
+	if e.Out != nil {
+		fmt.Fprintf(e.Out, f, a...)
+	}
+	if e.Log != nil {
+		e.Log.Quiet = true // console already shows it; the log file keeps a copy
+		e.Log.Printf("%s", strings.TrimRight(fmt.Sprintf(f, a...), "\n"))
+	}
+}
+
+// manifestBase is the remote directory a set's archives live in: partial sets
+// written by `backup --source` are stored under partial/, never under sets/.
+func manifestBase(m *model.Manifest) string {
+	if m.Partial {
+		return "partial/" + m.SetID
+	}
+	return repo.SetPath(m.SetID)
+}
+
+func (e *Engine) statePath() string {
+	return filepath.Join(e.Home, "state", "restore-"+e.man.SetID+".json")
+}
+
+func (e *Engine) restoreTarget() string {
+	return e.targetForOverwrite(e.opts.Overwrite)
+}
+
+func (e *Engine) targetForOverwrite(overwrite bool) string {
+	target, _ := json.Marshal(struct {
+		Repository, ConfigFile, Root, SourceID  string
+		FilesOnly, Overwrite, ApplySystemConfig bool
+	}{e.RC.Full(""), e.RC.ConfigFile, e.opts.Root, e.opts.SourceID,
+		e.opts.FilesOnly, overwrite, e.Cfg.Restore.ApplySystemConfig})
+	return repo.Sum(target)
+}
+
+func (e *Engine) readProgress() (*restoreState, error) {
+	b, err := os.ReadFile(e.statePath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read restore progress: %w", err)
+	}
+	var st restoreState
+	if err := json.Unmarshal(b, &st); err != nil {
+		return nil, fmt.Errorf("read restore progress: %w", err)
+	}
+	return &st, nil
+}
+
+func (e *Engine) loadProgress() error {
+	st, err := e.readProgress()
+	if err != nil || st == nil {
+		return err
+	}
+	if st.SetID != e.man.SetID || st.Target != e.restoreTarget() {
+		return errors.New("restore progress belongs to a different or unknown target; use the original restore options or restart without --resume")
+	}
+	if len(st.Extracting) != 0 {
+		return interruptedExtraction(st.Extracting)
+	}
+	for _, id := range st.Done {
+		e.done[id] = true
+	}
+	e.pf("resuming: %d sources already restored\n", len(e.done))
+	return nil
+}
+
+func interruptedExtraction(ids []string) error {
+	return fmt.Errorf("restore interrupted during extraction of %s; inspect the affected files, then repeat the original restore options with --overwrite and without --resume, or use a separate GOKUPPER_HOME and a clean destination", strings.Join(ids, ", "))
+}
+
+// A fresh retry can resolve a pending extraction only by explicitly replacing
+// files at the original target. A separate working directory preserves its journal.
+func (e *Engine) checkFreshProgress() error {
+	st, err := e.readProgress()
+	if err != nil || st == nil || len(st.Extracting) == 0 {
+		return err
+	}
+	if !e.opts.Overwrite || st.SetID != e.man.SetID ||
+		(st.Target != e.restoreTarget() && st.Target != e.targetForOverwrite(false)) {
+		return interruptedExtraction(st.Extracting)
+	}
+	if e.Cfg.Restore.ApplySystemConfig {
+		for _, r := range e.man.Results {
+			for _, id := range st.Extracting {
+				if r.Source.ID == id && r.Source.Kind == model.KindSystemConfig {
+					return errors.New("incomplete system config extraction requires a separate GOKUPPER_HOME and clean destination; automatic system config apply keeps existing files")
+				}
+			}
+		}
+	}
+	for _, id := range st.Extracting {
+		e.extracting[id] = true
+	}
+	return nil
+}
+
+func (e *Engine) saveProgress() error {
+	st := restoreState{SetID: e.man.SetID, Target: e.restoreTarget()}
+	for k := range e.done {
+		st.Done = append(st.Done, k)
+	}
+	sort.Strings(st.Done)
+	for id := range e.extracting {
+		st.Extracting = append(st.Extracting, id)
+	}
+	sort.Strings(st.Extracting)
+	b, _ := json.Marshal(st)
+	if err := sysutil.WriteFileAtomic(e.statePath(), b, 0o600); err != nil {
+		return fmt.Errorf("save restore progress: %w", err)
+	}
+	return nil
+}
+
+// Run executes the restore.
+func (e *Engine) Run(ctx context.Context, opts Options) error {
+	e.opts = opts
+	e.done = map[string]bool{}
+	e.extracting = map[string]bool{}
+	if e.opts.Root == "" {
+		e.opts.Root = "/"
+	}
+	root, err := filepath.Abs(e.opts.Root)
+	if err != nil {
+		return err
+	}
+	e.opts.Root = root
+	start := time.Now()
+	// 3. choose the set
+	var warn string
+	if opts.SetID != "" {
+		m, cs, err := e.Repo.LoadManifest(ctx, opts.SetID)
+		if err != nil {
+			return err
+		}
+		e.man, e.cs = m, cs
+	} else {
+		resolve := e.Repo.ResolveLatest
+		if opts.SourceID == "" {
+			resolve = e.Repo.ResolveLatestAvailable
+		}
+		id, m, w, err := resolve(ctx)
+		if err != nil {
+			return err
+		}
+		warn = w
+		_, cs, err := e.Repo.LoadManifest(ctx, id)
+		if err != nil {
+			return err
+		}
+		e.man, e.cs = m, cs
+	}
+	if warn != "" {
+		e.pf("WARNING: %s\n", warn)
+	}
+	e.base = manifestBase(e.man)
+	e.pf("restore set %s (created %s, %d archives)\n", e.man.SetID, e.man.CreatedAt.Format(time.RFC3339), len(e.man.Results))
+	// 5. sizes pre-check (cheap); checksums are verified while downloading each archive
+	srcs := e.selected()
+	if len(srcs) == 0 {
+		return errors.New("no archived sources selected")
+	}
+	if err := e.preflight(ctx, srcs); err != nil {
+		return err
+	}
+	if opts.DryRun {
+		if opts.Resume {
+			if err := e.loadProgress(); err != nil {
+				return err
+			}
+		}
+		e.plan(srcs)
+		return nil
+	}
+	if !opts.Yes {
+		if !e.confirm(srcs) {
+			return errors.New("aborted: not confirmed (use --yes for unattended restore)")
+		}
+	}
+	lock, err := sysutil.AcquireLock(filepath.Join(e.Home, "state", "gokupper.lock"))
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	if opts.Resume {
+		if err := e.loadProgress(); err != nil {
+			return err
+		}
+	} else if err := e.checkFreshProgress(); err != nil {
+		return err
+	}
+	if err := e.saveProgress(); err != nil {
+		return err
+	}
+	if e.Tmp != nil {
+		e.Tmp.CleanStale()
+	}
+
+	byKind := func(kinds ...string) []model.SourceResult {
+		var out []model.SourceResult
+		for _, r := range srcs {
+			for _, k := range kinds {
+				if r.Source.Kind == k {
+					out = append(out, r)
+				}
+			}
+		}
+		return out
+	}
+	var failed []string
+	fail := func(phase string, err error) {
+		if err != nil {
+			e.pf("  FAILED: %s: %v\n", phase, err)
+			failed = append(failed, phase+": "+err.Error())
+		}
+	}
+	do := func(phase string, rs []model.SourceResult, fn func(context.Context, model.SourceResult) error) {
+		for _, r := range rs {
+			if e.done[r.Source.ID] {
+				e.pf("  skip (already restored): %s\n", r.Source.ID)
+				continue
+			}
+			e.pf("[%s] %s %s\n", phase, r.Source.Kind, r.Source.ID)
+			if err := fn(ctx, r); err != nil {
+				fail(r.Source.ID, err)
+				continue
+			}
+			id := r.Source.ID
+			wasExtracting := e.extracting[id]
+			delete(e.extracting, id)
+			e.done[id] = true
+			if err := e.saveProgress(); err != nil {
+				delete(e.done, id)
+				if wasExtracting {
+					e.extracting[id] = true
+				}
+				fail(id, err)
+			}
+		}
+	}
+	inventory := byKind(model.KindDockerInventory)
+	if opts.SourceID != "" {
+		do("docker-inventory", inventory, e.restoreInventory)
+	} else if len(inventory) > 0 {
+		fail("docker inventory", e.loadInventory(ctx, inventory[0].Archive))
+	}
+	// 9. files
+	do("files", byKind(model.KindProject, model.KindBind, model.KindFiles), e.restoreRooted)
+	do("system-config", byKind(model.KindSystemConfig), e.restoreSystemConfig)
+	if !opts.FilesOnly {
+		// 11. images
+		do("images", byKind(model.KindImage), e.restoreImage)
+		// 10. networks / volumes / containers
+		if len(failed) == 0 {
+			fail("docker create", e.createDocker(ctx))
+		}
+		// 15. volumes then sqlite, before any application starts
+		do("volumes", byKind(model.KindVolume), e.restoreVolume)
+	}
+	do("sqlite", byKind(model.KindSQLite), e.restoreSQLite)
+	if !opts.FilesOnly {
+		redis := byKind(model.KindRedis)
+		databases := byKind(model.KindPostgresGlobals, model.KindMySQLUsers, model.KindPostgres, model.KindMongo, model.KindMySQL)
+		if len(failed) == 0 {
+			do("redis before start", redis, e.restoreDB)
+		}
+		if len(failed) == 0 {
+			fail("start databases", e.startDatabases(ctx, append(redis, databases...)))
+		}
+		if len(failed) == 0 {
+			do("database", databases, e.restoreDB)
+		}
+		if len(failed) == 0 {
+			fail("start applications", e.startApps(ctx, append(redis, databases...)))
+		} else {
+			e.pf("Application startup skipped because an earlier restore step failed\n")
+		}
+	}
+	do("gokupper-config", byKind(model.KindConfig), e.restoreConfig)
+	for _, m := range e.manual {
+		e.pf("MANUAL ACTION: %s\n", m)
+	}
+	for _, w := range e.warnings {
+		e.pf("WARNING: %s\n", w)
+	}
+	if e.Status != nil {
+		_ = e.Status.SetRestore(time.Now().UTC())
+	}
+	e.pf("restore finished in %s, %d failure(s)\n", time.Since(start).Round(time.Second), len(failed))
+	if len(failed) > 0 {
+		return fmt.Errorf("restore incomplete: %s", strings.Join(failed, "; "))
+	}
+	if err := os.Remove(e.statePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("clear restore progress: %w", err)
+	}
+	return nil
+}
+
+func (e *Engine) selected() []model.SourceResult {
+	var out []model.SourceResult
+	for _, id := range e.man.RestoreOrder {
+		for _, r := range e.man.Results {
+			if r.Source.ID != id || r.Archive == nil {
+				continue
+			}
+			if e.opts.SourceID != "" && r.Source.ID != e.opts.SourceID {
+				continue
+			}
+			if e.opts.FilesOnly && (usesDocker(r.Source.Kind) || (r.Source.Kind == model.KindDockerInventory && e.opts.SourceID == "")) {
+				continue
+			}
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (e *Engine) preflight(ctx context.Context, srcs []model.SourceResult) error {
+	if e.man.OS != "linux" {
+		return fmt.Errorf("backup was created on %s; only linux is supported", e.man.OS)
+	}
+	var max int64
+	for _, r := range srcs {
+		if r.Archive.Size > max {
+			max = r.Archive.Size
+		}
+		if ent, err := e.RC.Stat(ctx, e.base+"/"+r.Archive.Path); err != nil {
+			return fmt.Errorf("archive %s missing in remote: %w", r.Archive.Path, err)
+		} else if ent.Size != r.Archive.Size {
+			return fmt.Errorf("archive %s has wrong size (%d != %d)", r.Archive.Path, ent.Size, r.Archive.Size)
+		}
+		if cs, ok := e.cs.Files[r.Archive.Path]; !ok || cs.SHA256 != r.Archive.SHA256 {
+			return fmt.Errorf("checksums.json disagrees with manifest for %s", r.Archive.Path)
+		}
+	}
+	// A dry run may arrive without a tmp dir; never dereference a nil e.Tmp and
+	// never create state/, logs/ or tmp/ just to print a plan.
+	tmpDir := sysutil.ResolveTmpDir(e.Home)
+	if e.Tmp != nil {
+		tmpDir = e.Tmp.Dir
+	}
+	free, err := sysutil.FreeBytes(tmpDir)
+	if err != nil {
+		return err
+	}
+	if free < uint64(max)*2+(uint64(e.Cfg.MinFreeDiskMB)<<20)/4 {
+		return fmt.Errorf("not enough local disk space for the largest archive (%d MiB needed in %s)", (max*2)>>20, tmpDir)
+	}
+	if e.man.Arch != goarch() {
+		e.warnings = append(e.warnings, fmt.Sprintf("architecture differs (backup %s, here %s): custom docker images may not run", e.man.Arch, goarch()))
+	}
+	need := map[string]bool{toolTar: true}
+	needCompose := !e.opts.FilesOnly && e.opts.SourceID == ""
+	if needCompose {
+		need[toolDocker] = true
+	}
+	for _, r := range srcs {
+		if r.Source.Kind == model.KindSQLite {
+			need[toolSQLite3] = true
+		}
+		if usesDocker(r.Source.Kind) {
+			need[toolDocker] = true
+		}
+	}
+	missing := hostMissing(need, needCompose)
+	if len(missing) == 0 {
+		return nil
+	}
+	pm, havePM := detectPkgManager(exec.LookPath)
+	if e.opts.DryRun {
+		w := "missing tools (install with --install-deps): " + strings.Join(missing, ", ")
+		if havePM {
+			w += fmt.Sprintf("; %s would install: %s", pm.Name, strings.Join(pm.planned(missing), " "))
+		}
+		e.warnings = append(e.warnings, w)
+		return nil
+	}
+	if !(e.opts.InstallDeps || e.Cfg.Restore.InstallPackages) {
+		return fmt.Errorf("missing tools: %s (install them or pass --install-deps)", strings.Join(missing, ", "))
+	}
+	if !havePM {
+		return fmt.Errorf("missing tools: %s; no supported package manager (apt-get, dnf, yum, zypper, pacman) found, install them manually", strings.Join(missing, ", "))
+	}
+	pkgs, err := pm.resolvePackages(ctx, missing)
+	if err != nil {
+		return fmt.Errorf("install missing tools: %w", err)
+	}
+	argv := pm.installArgs(pkgs)
+	e.pf("detected package manager: %s\n", pm.Name)
+	e.pf("installing packages: %s\n", strings.Join(pkgs, " "))
+	cmd := exec.CommandContext(ctx, pm.Name, argv...)
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("package installation failed (%s %s): %w", pm.Name, strings.Join(pkgs, " "), err)
+	}
+	// Apt/dnf happily exit 0 for a plugin package that only lands on the next
+	// boot, so the tools are probed again instead of assuming success.
+	if still := hostMissing(need, needCompose); len(still) > 0 {
+		return fmt.Errorf("package installation (%s %s) completed but these tools are still missing: %s; install them manually and re-run the restore", pm.Name, strings.Join(pkgs, " "), strings.Join(still, ", "))
+	}
+	return nil
+}
+
+func (e *Engine) confirm(srcs []model.SourceResult) bool {
+	st, err := os.Stdin.Stat()
+	if err != nil || st.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	e.plan(srcs)
+	fmt.Fprint(e.Out, "\nThis will overwrite files/containers/databases. Type 'yes' to continue: ")
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	return strings.TrimSpace(line) == "yes"
+}
+
+func (e *Engine) plan(srcs []model.SourceResult) {
+	e.pf("RESTORE PLAN (dry run, nothing changed)\n")
+	var total int64
+	for _, r := range srcs {
+		total += r.Archive.Size
+		mark := ""
+		if e.done[r.Source.ID] {
+			mark = " [already restored]"
+		}
+		dest := r.Source.Path
+		if r.Source.Kind == model.KindVolume {
+			dest = "docker volume " + r.Source.Volume
+		}
+		if isDB(r.Source.Kind) {
+			dest = fmt.Sprintf("%s %s in container %s", r.Source.DBType, r.Source.DBName, r.Source.Container)
+		}
+		e.pf("  %-9s %-14s %10d B  -> %s%s\n", r.Source.Kind, r.Source.ID, r.Archive.Size, dest, mark)
+	}
+	e.pf("total download: %d MiB, one archive at a time\n", total>>20)
+	if e.opts.Root != "/" && !e.opts.FilesOnly {
+		// Compose project directories and config files come from the backed-up
+		// host, so the plan states where they will be looked up on this host.
+		e.pf("absolute paths, Docker Compose project directories and -f files are rebased under --root %s\n", e.opts.Root)
+		seen := map[string]bool{}
+		for _, c := range e.conts {
+			if c.ComposeProject == "" || seen[c.ComposeProject] {
+				continue
+			}
+			seen[c.ComposeProject] = true
+			e.pf("  compose %-20s --project-directory %s\n", c.ComposeProject, e.rebase(c.ComposeDir))
+			for _, f := range c.ComposeFiles {
+				e.pf("  compose %-20s -f %s\n", c.ComposeProject, e.rebase(f))
+			}
+		}
+	}
+	for _, w := range e.warnings {
+		e.pf("WARNING: %s\n", w)
+	}
+	var unsupported []string
+	for _, r := range e.man.Results {
+		if r.Archive == nil && (r.Source.State == model.StateUnsupported || r.Source.State == model.StateFailed || r.Source.State == model.StateRequiresConfig) {
+			unsupported = append(unsupported, r.Source.Kind+":"+r.Source.Name+" ("+r.Source.State+")")
+		}
+	}
+	for _, u := range unsupported {
+		e.pf("NOT RESTORABLE (not backed up): %s\n", u)
+	}
+}
+
+func isDB(k string) bool {
+	switch k {
+	case model.KindPostgres, model.KindPostgresGlobals, model.KindMongo, model.KindMySQL, model.KindMySQLUsers, model.KindRedis:
+		return true
+	}
+	return false
+}
+
+func usesDocker(kind string) bool {
+	return kind == model.KindImage || kind == model.KindVolume || isDB(kind)
+}
+
+func goarch() string {
+	var u syscall.Utsname
+	_ = syscall.Uname(&u)
+	var b []byte
+	for _, c := range u.Machine {
+		if c == 0 {
+			break
+		}
+		b = append(b, byte(c))
+	}
+	switch string(b) {
+	case "x86_64":
+		return "amd64"
+	case "aarch64":
+		return "arm64"
+	}
+	return string(b)
+}
+
+// fetch downloads one archive into tmp and verifies size and SHA-256 BEFORE it is used.
+func (e *Engine) fetch(ctx context.Context, rec *model.ArchiveRecord) (*sysutil.File, error) {
+	f, err := e.Tmp.Create("restore")
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.New()
+	var lastErr error
+	for attempt := 0; attempt <= e.Cfg.Timeouts.Retries; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(e.Cfg.Timeouts.BackoffSeconds) * time.Second << (attempt - 1))
+		}
+		_, _ = f.Seek(0, 0)
+		_ = f.Truncate(0)
+		h.Reset()
+		lastErr = e.RC.Cat(ctx, e.base+"/"+rec.Path, io.MultiWriter(f, h))
+		f.Track()
+		if lastErr == nil {
+			st, _ := f.Stat()
+			switch {
+			case st.Size() != rec.Size:
+				lastErr = fmt.Errorf("size mismatch for %s: %d != %d", rec.Path, st.Size(), rec.Size)
+			case hex.EncodeToString(h.Sum(nil)) != rec.SHA256:
+				lastErr = fmt.Errorf("sha256 mismatch for %s: archive is corrupt, refusing to extract", rec.Path)
+			default:
+				if err := f.Sync(); err != nil {
+					f.Remove()
+					return nil, err
+				}
+				return f, nil
+			}
+		}
+	}
+	f.Remove()
+	return nil, lastErr
+}
+
+func rel(abs string) string { return stream.CleanRel(abs) }
+
+// recordExtraction persists a flag before starting a non-atomic extraction and
+// reports whether the source was already marked before the call.
+func (e *Engine) recordExtraction(id string, extracting bool) (alreadyMarked bool, err error) {
+	alreadyMarked = e.extracting[id]
+	if extracting {
+		e.extracting[id] = true
+	} else {
+		delete(e.extracting, id)
+	}
+	if err := e.saveProgress(); err != nil {
+		if alreadyMarked {
+			e.extracting[id] = true
+		} else {
+			delete(e.extracting, id)
+		}
+		return alreadyMarked, err
+	}
+	return alreadyMarked, nil
+}
+
+func (e *Engine) tarExtract(id, archive, dir string, extra ...string) error {
+	args := []string{"-x", "-z", "-f", archive, "-C", dir, "--numeric-owner", "--acls", "--xattrs", "--xattrs-include=*", "-p"}
+	if os.Geteuid() == 0 {
+		args = append(args, "--same-owner")
+	}
+	args = append(args, extra...)
+	cmd := exec.Command("tar", args...)
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
+	const stderrLimit = 4096
+	eb := sysutil.NewLimitedBuffer(stderrLimit)
+	cmd.Stderr = eb
+	alreadyMarked, err := e.recordExtraction(id, true)
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		// No extractor started, so the source can be retried safely.
+		startErr := fmt.Errorf("start tar extract: %w", err)
+		if alreadyMarked {
+			return startErr
+		}
+		_, clearErr := e.recordExtraction(id, false)
+		return errors.Join(startErr, clearErr)
+	}
+	if err := cmd.Wait(); err != nil {
+		stderr := eb.String()
+		extractErr := fmt.Errorf("tar extract: %w: %s", err, strings.TrimSpace(stderr))
+		if !alreadyMarked && len(stderr) < stderrLimit && tarOpenPermissionFailure(err, stderr) {
+			_, clearErr := e.recordExtraction(id, false)
+			return errors.Join(extractErr, clearErr)
+		}
+		return extractErr
+	}
+	// The source completion checkpoint clears this entry.
+	return nil
+}
+
+// tarOpenPermissionFailure recognizes a normally exited GNU tar process whose
+// only failures were denied file opens, before those files could be written.
+func tarOpenPermissionFailure(err error, stderr string) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		return false
+	}
+	lines := strings.Split(strings.TrimSpace(stderr), "\n")
+	const summary = "tar: Exiting with failure status due to previous errors"
+	if len(lines) < 2 || lines[len(lines)-1] != summary {
+		return false
+	}
+	for _, line := range lines[:len(lines)-1] {
+		if !strings.HasPrefix(line, "tar: ") || !strings.HasSuffix(line, ": Cannot open: Permission denied") {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) restoreRooted(ctx context.Context, r model.SourceResult) error {
+	var rules Rules
+	s := r.Source
+	switch s.Kind {
+	case model.KindFiles:
+		for _, f := range s.Files {
+			rules.Exact = append(rules.Exact, rel(f))
+		}
+	default:
+		rules.Prefixes = []string{rel(s.Path)}
+	}
+	return e.extractVerified(ctx, r, rules, e.opts.Root)
+}
+
+func (e *Engine) extractVerified(ctx context.Context, r model.SourceResult, rules Rules, dest string) error {
+	f, err := e.fetch(ctx, r.Archive)
+	if err != nil {
+		return err
+	}
+	defer f.Remove()
+	if _, err := ValidateArchive(f.Name(), rules); err != nil {
+		return fmt.Errorf("archive rejected: %w", err)
+	}
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return err
+	}
+	if e.opts.Overwrite {
+		return e.tarExtract(r.Source.ID, f.Name(), dest)
+	}
+	// Safe default: never replace files that already exist on this host.
+	return e.tarExtract(r.Source.ID, f.Name(), dest, "--skip-old-files")
+}
+
+func (e *Engine) restoreSystemConfig(ctx context.Context, r model.SourceResult) error {
+	var rules Rules
+	for _, f := range r.Source.Files {
+		rules.Prefixes = append(rules.Prefixes, rel(f))
+	}
+	stage := filepath.Join(e.Home, "state", "restored-system-config")
+	if e.Cfg.Restore.ApplySystemConfig {
+		// Never overwrite: existing system files are kept.
+		f, err := e.fetch(ctx, r.Archive)
+		if err != nil {
+			return err
+		}
+		defer f.Remove()
+		if _, err := ValidateArchive(f.Name(), rules); err != nil {
+			return err
+		}
+		return e.tarExtract(r.Source.ID, f.Name(), e.opts.Root, "--skip-old-files")
+	}
+	e.manual = append(e.manual, "system configuration was extracted to "+stage+"; review and copy what you need (or set restore.apply_system_config=true). machine-id, SSH host keys and NIC configs are never restored automatically")
+	return e.extractVerified(ctx, r, rules, stage)
+}
+
+func (e *Engine) restoreImage(ctx context.Context, r model.SourceResult) error {
+	f, err := e.fetch(ctx, r.Archive)
+	if err != nil {
+		return err
+	}
+	defer f.Remove()
+	gz, err := gzip.NewReader(io.NewSectionReader(f, 0, r.Archive.Size))
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	cmd := exec.CommandContext(ctx, "docker", "load")
+	cmd.Stdin = gz
+	eb := sysutil.NewLimitedBuffer(2048)
+	cmd.Stderr, cmd.Stdout = eb, eb
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("docker load: %w: %s", err, eb.String())
+	}
+	return nil
+}
+
+func (e *Engine) restoreVolume(ctx context.Context, r model.SourceResult) error {
+	mp, err := e.volumeMountpoint(ctx, r.Source.Volume)
+	if err != nil {
+		return err
+	}
+	return e.extractVerified(ctx, r, Rules{Any: true}, mp)
+}
+
+func (e *Engine) volumeMountpoint(ctx context.Context, name string) (string, error) {
+	out, err := e.D.Run(ctx, "volume", "inspect", "-f", "{{.Mountpoint}}", name)
+	if err != nil {
+		if _, err2 := e.D.Run(ctx, "volume", "create", name); err2 != nil {
+			return "", err2
+		}
+		out, err = e.D.Run(ctx, "volume", "inspect", "-f", "{{.Mountpoint}}", name)
+		if err != nil {
+			return "", err
+		}
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error {
+	dest := r.Source.Path
+	if r.Source.Meta["volume_relpath"] != "" && r.Source.Volume != "" && !e.opts.FilesOnly {
+		mp, err := e.volumeMountpoint(ctx, r.Source.Volume)
+		if err != nil {
+			return err
+		}
+		dest = filepath.Join(mp, r.Source.Meta["volume_relpath"])
+	} else {
+		dest = filepath.Join(e.opts.Root, dest)
+	}
+	f, err := e.fetch(ctx, r.Archive)
+	if err != nil {
+		return err
+	}
+	defer f.Remove()
+	if _, err := ValidateArchive(f.Name(), Rules{Exact: []string{"meta.json", "database.sqlite"}}); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(e.Tmp.Dir, "sq")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	files, err := ExtractEntries(f.Name(), dir, "meta.json", "database.sqlite")
+	if err != nil || files["database.sqlite"] == "" {
+		return fmt.Errorf("sqlite archive incomplete: %v", err)
+	}
+	if err := e.checkSQLite(ctx, r, files["database.sqlite"]); err != nil {
+		return err
+	}
+	if !e.opts.Overwrite {
+		if _, err := os.Lstat(dest); err == nil {
+			e.pf("  skip (destination exists): %s\n", dest)
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(files["database.sqlite"])
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".gokupper-restore-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if _, err := io.Copy(tmp, in); err != nil {
+		return err
+	}
+	var meta backup.MetaDoc
+	if b, err := os.ReadFile(files["meta.json"]); err == nil {
+		_ = json.Unmarshal(b, &meta)
+	}
+	if meta.Mode != 0 {
+		if err := tmp.Chmod(os.FileMode(meta.Mode)); err != nil {
+			return err
+		}
+	}
+	if os.Geteuid() == 0 && meta.Uid >= 0 && meta.HasOwner {
+		if err := tmp.Chown(meta.Uid, meta.Gid); err != nil {
+			return err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	// Removing the sidecars and replacing the database is not atomic, so the
+	// journal records the destructive phase before it starts (as tarExtract does).
+	alreadyMarked, err := e.recordExtraction(r.Source.ID, true)
+	if err != nil {
+		return err
+	}
+	// Gokupper starts containers only after their restored database files are in place.
+	for _, sfx := range []string{"-wal", "-shm", "-journal"} {
+		if err := os.Remove(dest + sfx); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if e.opts.Overwrite {
+		if err := os.Rename(tmp.Name(), dest); err != nil {
+			return err
+		}
+	} else if err := os.Link(tmp.Name(), dest); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			e.pf("  skip (destination exists): %s\n", dest)
+			return nil
+		}
+		return err
+	}
+	if !alreadyMarked {
+		_, _ = e.recordExtraction(r.Source.ID, false)
+	}
+	return nil
+}
+
+const sqliteHeader = "SQLite format 3\x00"
+
+// checkSQLite validates a staged database file. A custom or mapping collation the
+// host's sqlite3 does not know makes quick_check fail on an otherwise intact
+// file, so that failure alone is downgraded to a warning backed by a header
+// check. Real corruption still aborts the restore.
+func (e *Engine) checkSQLite(ctx context.Context, r model.SourceResult, path string) error {
+	out, err := exec.CommandContext(ctx, "sqlite3", "-readonly", path, "PRAGMA quick_check;").CombinedOutput()
+	check := strings.TrimSpace(string(out))
+	if err == nil && check == "ok" {
+		return nil
+	}
+	if !collationUnsupported(check) {
+		if check == "" && err != nil {
+			check = err.Error()
+		}
+		return fmt.Errorf("restored sqlite file failed quick_check: %s", check)
+	}
+	e.pf("  WARNING: sqlite quick_check skipped for %s (unsupported custom collation: %s)\n", r.Source.Name, check)
+	e.warnings = append(e.warnings, fmt.Sprintf("sqlite quick_check skipped for %s (unsupported custom collation: %s)", r.Source.Name, check))
+	return verifySQLiteHeader(path)
+}
+
+func collationUnsupported(out string) bool {
+	l := strings.ToLower(out)
+	return strings.Contains(l, "no such collation sequence") || strings.Contains(l, "unknown collation")
+}
+
+// verifySQLiteHeader accepts a file only when it starts with the SQLite magic.
+func verifySQLiteHeader(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	buf := make([]byte, len(sqliteHeader))
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return fmt.Errorf("restored sqlite file is unreadable: %w", err)
+	}
+	if string(buf) != sqliteHeader {
+		return errors.New("restored sqlite file is corrupt: missing SQLite header")
+	}
+	return nil
+}

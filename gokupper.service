@@ -1,0 +1,19 @@
+[Unit]
+Description=Gokupper backup run
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/gokupper
+ExecStart=/opt/gokupper/gokupper backup
+User=root
+Nice=10
+IOSchedulingClass=idle
+Restart=no
+# never restart-loop; the timer is the only trigger
+TimeoutStartSec=infinity
+TimeoutStopSec=5min
+# Exit code 3 means "run finished but the set is incomplete" (a required source
+# failed). It is intentionally NOT listed in SuccessExitStatus so that systemd
+# reports the unit as failed and monitoring/alerting picks it up.

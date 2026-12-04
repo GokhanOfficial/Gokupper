@@ -1,0 +1,157 @@
+package dbs
+
+import (
+	"context"
+	"io"
+	"net/url"
+	"strings"
+)
+
+type mongoAdapter struct{}
+
+func (mongoAdapter) DumpEntry() string    { return "dump.archive" }
+func (mongoAdapter) GlobalsEntry() string { return "" }
+
+func (mongoAdapter) DumpGlobals(context.Context, *Env, *Instance, io.Writer) (bool, error) {
+	return false, nil
+}
+func (mongoAdapter) RestoreGlobals(context.Context, *Env, *Instance, io.Reader) error { return nil }
+
+func mongoURI(in *Instance, port string) string {
+	host := "localhost:" + port
+	if in.Creds.User == "" {
+		return "mongodb://" + host + "/?directConnection=true"
+	}
+	auth := firstNonEmpty(in.Creds.AuthDB, "admin")
+	return "mongodb://" + url.QueryEscape(in.Creds.User) + ":" + url.QueryEscape(in.Creds.Password) + "@" + host +
+		"/?authSource=" + url.QueryEscape(auth) + "&directConnection=true"
+}
+
+func mongoPort(in *Instance) string {
+	toks := append(append([]string{}, in.C.Entrypoint...), in.C.Cmd...)
+	for i, t := range toks {
+		if t == "--port" && i+1 < len(toks) {
+			return toks[i+1]
+		}
+		if strings.HasPrefix(t, "--port=") {
+			return strings.TrimPrefix(t, "--port=")
+		}
+	}
+	return "27017"
+}
+
+// The URI travels in the exec environment, never in process arguments.
+func mongoEnv(in *Instance) map[string]string {
+	return map[string]string{"GOKUPPER_MONGO_URI": mongoURI(in, mongoPort(in))}
+}
+
+func (mongoAdapter) shell(in *Instance) string {
+	if in.Extra["shell"] != "" {
+		return in.Extra["shell"]
+	}
+	return "mongosh"
+}
+
+func (m mongoAdapter) eval(ctx context.Context, e *Env, in *Instance, js string) (string, error) {
+	env := mongoEnv(in)
+	env["GOKUPPER_JS"] = js
+	b, err := e.D.ExecOut(ctx, in.C.Name, env, "sh", "-c", `exec `+m.shell(in)+` "$GOKUPPER_MONGO_URI" --quiet --eval "$GOKUPPER_JS"`)
+	return strings.TrimSpace(string(b)), err
+}
+
+func (m mongoAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
+	if !in.C.Running {
+		in.Cold = true
+		return nil
+	}
+	in.Extra = map[string]string{}
+	switch {
+	case e.D.HasExecutable(ctx, in.C.Name, "mongosh"):
+		in.Extra["shell"] = "mongosh"
+	case e.D.HasExecutable(ctx, in.C.Name, "mongo"):
+		in.Extra["shell"] = "mongo"
+	default:
+		return fail(in, "unsupported", "no mongosh/mongo shell in container")
+	}
+	if miss := missingTools(ctx, e, in, "mongodump", "mongorestore"); len(miss) > 0 {
+		return fail(in, "unsupported", "native tools missing in container: "+strings.Join(miss, ","))
+	}
+	ov := applyOverride(ctx, e, in)
+	type cand struct{ u, p, a, o string }
+	var cands []cand
+	if ov != nil && ov.User != "" {
+		cands = append(cands, cand{ov.User, ov.Password, ov.AuthDatabase, "override"})
+	}
+	u, o1 := envOrFile(ctx, e, in.C, "MONGO_INITDB_ROOT_USERNAME")
+	p, o2 := envOrFile(ctx, e, in.C, "MONGO_INITDB_ROOT_PASSWORD")
+	if u != "" {
+		cands = append(cands, cand{u, p, "admin", firstNonEmpty(o2, o1)})
+	}
+	cands = append(cands, cand{"", "", "", "no-auth"})
+	for _, c := range cands {
+		in.Creds = Creds{User: c.u, Password: c.p, AuthDB: c.a, Origin: c.o}
+		// listDatabases needs auth when enabled, so success proves the credential works.
+		out, err := m.eval(ctx, e, in, `db.adminCommand({listDatabases:1,nameOnly:true}).databases.map(d=>d.name).join("\n")`)
+		if err != nil {
+			continue
+		}
+		for _, n := range lines([]byte(out)) {
+			if n == "local" || n == "config" {
+				continue
+			}
+			note := ""
+			if n == "admin" {
+				note = "users-and-roles"
+			}
+			in.DBs = append(in.DBs, DBInfo{Name: n, Note: note})
+		}
+		hello, _ := m.eval(ctx, e, in, `var h=db.hello(); print((h.msg||"")+"|"+(h.setName||"")+"|"+db.version())`)
+		parts := strings.Split(lastLine(hello), "|")
+		if len(parts) == 3 {
+			in.Version = parts[2]
+			in.Major = strings.SplitN(parts[2], ".", 2)[0]
+			if parts[0] == "isdbgrid" {
+				return fail(in, "unsupported", "sharded cluster (mongos) is not supported by Gokupper")
+			}
+			if parts[1] != "" {
+				in.Note("replica set " + "member: per-database dumps are not a single point-in-time snapshot")
+			}
+		}
+		in.Note("per-database dumps are not point-in-time consistent across databases")
+		e.registerSecret(in.Creds.Password)
+		in.State = "ok"
+		return nil
+	}
+	return fail(in, "auth_failed", "no working credential (env/secret/override); configure databases[] override")
+}
+
+func lastLine(s string) string {
+	l := lines([]byte(s))
+	if len(l) == 0 {
+		return ""
+	}
+	return l[len(l)-1]
+}
+
+func (mongoAdapter) DumpDB(ctx context.Context, e *Env, in *Instance, db string, w io.Writer) error {
+	e.registerSecret(in.Creds.Password)
+	script := `exec mongodump --uri="$GOKUPPER_MONGO_URI" --db="$GOKUPPER_DB" --archive --quiet`
+	env := mongoEnv(in)
+	env["GOKUPPER_DB"] = db
+	if db == "admin" {
+		script += " --dumpDbUsersAndRoles"
+	}
+	cmd := e.D.ExecCmd(ctx, in.C.Name, env, false, "sh", "-c", script)
+	return runTo(cmd, w, in.Creds.Password, url.QueryEscape(in.Creds.Password))
+}
+
+func (mongoAdapter) RestoreDB(ctx context.Context, e *Env, in *Instance, db DBInfo, r io.Reader) error {
+	script := `exec mongorestore --uri="$GOKUPPER_MONGO_URI" --archive --quiet`
+	if db.Name != "admin" {
+		script += " --drop"
+	} else {
+		script += " --restoreDbUsersAndRoles"
+	}
+	cmd := e.D.ExecCmd(ctx, in.C.Name, mongoEnv(in), true, "sh", "-c", script)
+	return runIn(cmd, r, in.Creds.Password, url.QueryEscape(in.Creds.Password))
+}

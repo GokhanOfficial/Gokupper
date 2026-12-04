@@ -1,0 +1,839 @@
+package restore
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"gokupper/internal/config"
+	"gokupper/internal/dockerx"
+	"gokupper/internal/model"
+	"gokupper/internal/rclone"
+	"gokupper/internal/repo"
+	"gokupper/internal/sysutil"
+)
+
+const testSetID = "2024-01-02T030405Z"
+
+// fakeRclone serves $FAKE_REMOTE as an rclone remote. Only the two subcommands a
+// restore performs before extraction are implemented: cat and lsjson.
+const fakeRcloneScript = `#!/bin/sh
+cmd="$1"
+shift
+case "$cmd" in
+lsjson)
+	if [ "$1" = "-R" ]; then shift; fi
+	dir="$FAKE_REMOTE/${1#*:}"
+	printf '['
+	sep=''
+	for f in "$dir"/*; do
+		[ -f "$f" ] || continue
+		n=$(basename "$f")
+		s=$(stat -c %s "$f")
+		printf '%s{"Path":"%s","Name":"%s","Size":%s,"IsDir":false,"ModTime":"2024-01-01T00:00:00Z"}' "$sep" "$n" "$n" "$s"
+		sep=','
+	done
+	printf ']'
+	;;
+cat)
+	exec cat "$FAKE_REMOTE/${1#*:}"
+	;;
+*)
+	echo "fake rclone: unsupported subcommand $cmd" >&2
+	exit 1
+	;;
+esac
+`
+
+// fakeDocker records every argv it receives and answers the calls a restore makes.
+const fakeDockerScript = `#!/bin/sh
+printf '%s\n' '--INV--' >> "$FAKE_DOCKER_ARGV"
+for a in "$@"; do
+	printf '%s\n' "$a" >> "$FAKE_DOCKER_ARGV"
+done
+case "$1" in
+inspect)
+	if [ -f "$FAKE_DOCKER_INSPECT" ]; then exec cat "$FAKE_DOCKER_INSPECT"; fi
+	exit 0
+	;;
+cp)
+	if [ "$FAKE_DOCKER_CP_FAIL" = "1" ]; then echo "fake docker: cp failed" >&2; exit 1; fi
+	exit 0
+	;;
+esac
+exit 0
+`
+
+// fixture is an Engine wired to a fake rclone, a fake docker and a temp home,
+// so no test needs a live Docker daemon or a real remote.
+type fixture struct {
+	t      *testing.T
+	dir    string
+	remote string
+	home   string
+	argv   string
+	bin    string
+	out    *bytes.Buffer
+	e      *Engine
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	f := &fixture{
+		t:      t,
+		dir:    dir,
+		remote: filepath.Join(dir, "remote"),
+		home:   filepath.Join(dir, "home"),
+		argv:   filepath.Join(dir, "docker.argv"),
+		bin:    filepath.Join(dir, "bin"),
+		out:    &bytes.Buffer{},
+	}
+	f.writeScript("rclone", fakeRcloneScript)
+	f.writeScript("docker", fakeDockerScript)
+	t.Setenv("FAKE_REMOTE", f.remote)
+	t.Setenv("FAKE_DOCKER_ARGV", f.argv)
+	t.Setenv("FAKE_DOCKER_INSPECT", filepath.Join(dir, "inspect.json"))
+	cfg := config.Default()
+	cfg.MinFreeDiskMB = 0
+	cfg.Timeouts.Retries = 0
+	rc := &rclone.Client{Bin: filepath.Join(f.bin, "rclone"), Remote: "test:"}
+	f.e = &Engine{
+		Cfg:        cfg,
+		Home:       f.home,
+		Version:    "test",
+		RC:         rc,
+		Repo:       &repo.Repo{RC: rc},
+		D:          &dockerx.Docker{Bin: filepath.Join(f.bin, "docker")},
+		Out:        f.out,
+		man:        &model.Manifest{SetID: testSetID, OS: "linux", Arch: goarch(), Complete: true},
+		done:       map[string]bool{},
+		extracting: map[string]bool{},
+		opts:       Options{Root: "/", Overwrite: true},
+	}
+	f.e.base = manifestBase(f.e.man)
+	return f
+}
+
+func (f *fixture) writeScript(name, body string) string {
+	f.t.Helper()
+	if err := os.MkdirAll(f.bin, 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	p := filepath.Join(f.bin, name)
+	if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+		f.t.Fatal(err)
+	}
+	return p
+}
+
+// withTmp gives the engine a temp dir, which every non-dry-run path needs.
+func (f *fixture) withTmp() {
+	f.t.Helper()
+	tmp, err := sysutil.NewTmp(filepath.Join(f.home, "tmp"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.e.Tmp = tmp
+}
+
+// archive publishes data under the set directory of the fake remote.
+func (f *fixture) archive(rel string, data []byte) *model.ArchiveRecord {
+	f.t.Helper()
+	p := filepath.Join(f.remote, repo.SetPath(testSetID), rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	return &model.ArchiveRecord{Path: rel, Size: int64(len(data)), RawSize: int64(len(data)), SHA256: hex.EncodeToString(sum[:])}
+}
+
+func (f *fixture) writeSetFile(rel string, data []byte) {
+	f.t.Helper()
+	p := filepath.Join(f.remote, repo.SetPath(testSetID), rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// dockerCalls returns the argv of every fake docker invocation.
+func (f *fixture) dockerCalls() [][]string {
+	b, err := os.ReadFile(f.argv)
+	if err != nil {
+		return nil
+	}
+	var out [][]string
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if line == "--INV--" {
+			out = append(out, nil)
+			continue
+		}
+		out[len(out)-1] = append(out[len(out)-1], line)
+	}
+	return out
+}
+
+func (f *fixture) journal() restoreState {
+	f.t.Helper()
+	b, err := os.ReadFile(f.e.statePath())
+	if err != nil {
+		f.t.Fatalf("read restore journal: %v", err)
+	}
+	var st restoreState
+	if err := json.Unmarshal(b, &st); err != nil {
+		f.t.Fatalf("parse restore journal: %v", err)
+	}
+	return st
+}
+
+type gzEntry struct {
+	name string
+	data []byte
+}
+
+func tarGz(t *testing.T, entries ...gzEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, e := range entries {
+		if err := tw.WriteHeader(&tar.Header{Name: e.name, Mode: 0o600, Size: int64(len(e.data)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(e.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// ---- GK-01: partial sets live under partial/, never under sets/ ----
+
+func TestManifestBase(t *testing.T) {
+	full := &model.Manifest{SetID: testSetID}
+	if got, want := manifestBase(full), repo.SetPath(testSetID); got != want {
+		t.Fatalf("full set base = %q, want %q", got, want)
+	}
+	partial := &model.Manifest{SetID: testSetID, Partial: true}
+	if got, want := manifestBase(partial), "partial/"+testSetID; got != want {
+		t.Fatalf("partial set base = %q, want %q", got, want)
+	}
+}
+
+// ---- GK-09: --root rebasing of Compose paths ----
+
+func TestRebase(t *testing.T) {
+	f := newFixture(t)
+	cases := []struct{ root, in, want string }{
+		{"/", "/srv/apps/app", "/srv/apps/app"},
+		{"", "/srv/apps/app", "/srv/apps/app"},
+		{"/tmp/drill", "/srv/apps/app", "/tmp/drill/srv/apps/app"},
+		{"/tmp/drill", "/srv/apps/app/docker-compose.yml", "/tmp/drill/srv/apps/app/docker-compose.yml"},
+		{"/tmp/drill", "", ""},
+	}
+	for _, c := range cases {
+		f.e.opts = Options{Root: c.root}
+		if got := f.e.rebase(c.in); got != c.want {
+			t.Errorf("rebase(root=%q, %q) = %q, want %q", c.root, c.in, got, c.want)
+		}
+	}
+}
+
+func TestCreateDockerRebasesComposePaths(t *testing.T) {
+	for _, tc := range []struct {
+		name, root, wantDir string
+	}{
+		{"drill", "/tmp/drill", "/tmp/drill/srv/apps/app"},
+		{"live", "/", "/srv/apps/app"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.e.opts = Options{Root: tc.root}
+			f.e.inv = &invDoc{}
+			f.e.conts = []dockerx.Container{{
+				Name:           "app-web-1",
+				Running:        true,
+				ComposeProject: "app",
+				ComposeDir:     "/srv/apps/app",
+				ComposeFiles:   []string{"/srv/apps/app/docker-compose.yml", "/srv/apps/app/override.yml"},
+				ComposeService: "web",
+			}}
+			if err := f.e.createDocker(context.Background()); err != nil {
+				t.Fatalf("createDocker: %v", err)
+			}
+			calls := f.dockerCalls()
+			if len(calls) != 1 {
+				t.Fatalf("expected one docker call, got %d: %v", len(calls), calls)
+			}
+			got := " " + strings.Join(calls[0], " ") + " "
+			for _, want := range []string{
+				" compose ",
+				" --project-directory " + tc.wantDir + " ",
+				" -f " + filepath.Join(tc.wantDir, "docker-compose.yml") + " ",
+				" -f " + filepath.Join(tc.wantDir, "override.yml") + " ",
+			} {
+				if !strings.Contains(got, want) {
+					t.Errorf("docker argv %v does not contain %q", calls[0], want)
+				}
+			}
+			if strings.Contains(got, " /srv/apps/app ") && tc.root != "/" {
+				t.Errorf("compose directory was not rebased: %v", calls[0])
+			}
+		})
+	}
+}
+
+func TestComposeHintIsRebased(t *testing.T) {
+	f := newFixture(t)
+	f.e.opts = Options{Root: "/tmp/drill"}
+	f.e.conts = []dockerx.Container{{
+		Name:           "db-1",
+		ComposeProject: "db",
+		ComposeDir:     "/srv/apps/db",
+		ComposeFiles:   []string{"/srv/apps/db/docker-compose.yml"},
+		ComposeService: "postgres",
+	}}
+	got := f.e.composeCommand("db-1")
+	for _, want := range []string{"--project-directory /tmp/drill/srv/apps/db", "-f /tmp/drill/srv/apps/db/docker-compose.yml", "docker compose -p db"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("compose hint %q does not contain %q", got, want)
+		}
+	}
+	if got := f.e.composeCommand("unknown"); got != "docker start unknown" {
+		t.Errorf("hint for an unknown container = %q", got)
+	}
+}
+
+// ---- GK-08: package manager detection and mapping ----
+
+func TestPkgManagerMappings(t *testing.T) {
+	byName := map[string]pkgManager{}
+	for _, pm := range pkgManagers() {
+		byName[pm.Name] = pm
+	}
+	want := map[string]struct{ tar, docker, sqlite, compose []string }{
+		"apt-get": {[]string{"tar"}, []string{"docker.io"}, []string{"sqlite3"}, []string{"docker-compose-v2", "docker-compose-plugin"}},
+		"dnf":     {[]string{"tar"}, []string{"docker-ce", "docker"}, []string{"sqlite"}, []string{"docker-compose-plugin"}},
+		"yum":     {[]string{"tar"}, []string{"docker-ce", "docker"}, []string{"sqlite"}, []string{"docker-compose-plugin"}},
+		"zypper":  {[]string{"tar"}, []string{"docker"}, []string{"sqlite3"}, []string{"docker-compose"}},
+		"pacman":  {[]string{"tar"}, []string{"docker"}, []string{"sqlite"}, []string{"docker-compose"}},
+	}
+	for name, w := range want {
+		pm, ok := byName[name]
+		if !ok {
+			t.Fatalf("%s: package manager not declared", name)
+		}
+		for _, c := range []struct {
+			label string
+			tool  string
+			want  []string
+		}{
+			{"tar", toolTar, w.tar},
+			{"docker", toolDocker, w.docker},
+			{"sqlite3", toolSQLite3, w.sqlite},
+			{"compose", toolCompose, w.compose},
+		} {
+			if got := pm.Package[c.tool]; !slices.Equal(got, c.want) {
+				t.Errorf("%s %s packages = %v, want %v", name, c.label, got, c.want)
+			}
+		}
+	}
+	// Compose v2 ships as a plugin on these distributions; the v1 binary is wrong.
+	for _, name := range []string{"apt-get", "dnf", "yum"} {
+		for _, c := range byName[name].Package[toolCompose] {
+			if c == "docker-compose" {
+				t.Errorf("%s maps Compose to the v1 package %q", name, c)
+			}
+		}
+	}
+	if got := strings.Join(byName["apt-get"].installArgs([]string{"docker.io", "sqlite3"}), " "); got != "install -y docker.io sqlite3" {
+		t.Errorf("apt-get install argv = %q", got)
+	}
+	if got := strings.Join(byName["pacman"].installArgs([]string{"docker"}), " "); got != "-S --noconfirm docker" {
+		t.Errorf("pacman install argv = %q", got)
+	}
+	// The dry-run plan must never pick the v1 helper for apt.
+	if got := byName["apt-get"].planned([]string{toolCompose, toolDocker}); !slices.Equal(got, []string{"docker.io", "docker-compose-v2"}) {
+		t.Errorf("apt-get planned packages = %v", got)
+	}
+}
+
+func TestDetectPkgManager(t *testing.T) {
+	look := func(present ...string) func(string) (string, error) {
+		return func(name string) (string, error) {
+			if slices.Contains(present, name) {
+				return "/usr/bin/" + name, nil
+			}
+			return "", errors.New("not found")
+		}
+	}
+	for _, c := range []struct {
+		present []string
+		want    string
+	}{
+		{[]string{"apt-get"}, "apt-get"},
+		{[]string{"dnf"}, "dnf"},
+		{[]string{"yum"}, "yum"},
+		{[]string{"zypper"}, "zypper"},
+		{[]string{"pacman"}, "pacman"},
+		{[]string{"apt-get", "dnf"}, "apt-get"}, // preference order is stable
+		{[]string{"pacman", "zypper"}, "zypper"},
+	} {
+		pm, ok := detectPkgManager(look(c.present...))
+		if !ok || pm.Name != c.want {
+			t.Errorf("detectPkgManager(%v) = %q, %v; want %q", c.present, pm.Name, ok, c.want)
+		}
+	}
+	if _, ok := detectPkgManager(look()); ok {
+		t.Error("detectPkgManager found a manager on a host that has none")
+	}
+}
+
+func TestResolvePackagesProbesCandidates(t *testing.T) {
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "probe")
+	body := "#!/bin/sh\nif [ \"$2\" = docker-compose-v2 ]; then exit 1; fi\nexit 0\n"
+	if err := os.WriteFile(probe, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pm := pkgManager{
+		Name:      "apt-get",
+		Args:      []string{"install", "-y"},
+		ProbeBin:  probe,
+		ProbeArgs: []string{"show"},
+		Package: map[string][]string{
+			toolCompose: {"docker-compose-v2", "docker-compose-plugin"},
+			toolTar:     {"tar"},
+		},
+	}
+	got, err := pm.resolvePackages(context.Background(), []string{toolCompose, toolTar})
+	if err != nil {
+		t.Fatalf("resolvePackages: %v", err)
+	}
+	if !slices.Equal(got, []string{"docker-compose-plugin", "tar"}) {
+		t.Fatalf("resolved packages = %v, want the plugin fallback", got)
+	}
+	if _, err := pm.resolvePackages(context.Background(), []string{toolDocker}); err == nil {
+		t.Fatal("resolvePackages accepted a tool with no package mapping")
+	} else if !strings.Contains(err.Error(), "docker") {
+		t.Errorf("error %q does not name the unmapped tool", err)
+	}
+}
+
+// ---- GK-10 and Live Forensics #3: restoreSQLite ----
+
+// sqliteDB seeds a real database file with the host sqlite3 (skipped without it).
+func sqliteDB(t *testing.T) []byte {
+	t.Helper()
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 is not installed")
+	}
+	p := filepath.Join(t.TempDir(), "seed.db")
+	if out, err := exec.Command("sqlite3", p, "CREATE TABLE t(x TEXT); INSERT INTO t VALUES('a');").CombinedOutput(); err != nil {
+		t.Fatalf("seed sqlite db: %v: %s", err, out)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func (f *fixture) sqliteResult(db []byte) model.SourceResult {
+	f.t.Helper()
+	meta := mustJSON(f.t, map[string]any{"source_id": "data-app-db", "kind": "sqlite", "mode": 0o640})
+	rec := f.archive("data/app/database.sqlite.tar.gz", tarGz(f.t,
+		gzEntry{"meta.json", meta},
+		gzEntry{"database.sqlite", db},
+	))
+	return model.SourceResult{
+		Source:  model.Source{ID: "data-app-db", Kind: model.KindSQLite, Name: "app.db", Path: "/srv/data/app.db"},
+		Archive: rec,
+	}
+}
+
+func TestRestoreSQLiteHappyPath(t *testing.T) {
+	db := sqliteDB(t)
+	f := newFixture(t)
+	f.withTmp()
+	f.e.opts = Options{Root: filepath.Join(f.dir, "root"), Overwrite: true}
+	r := f.sqliteResult(db)
+
+	dest := filepath.Join(f.e.opts.Root, "srv/data/app.db")
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, sfx := range []string{"-wal", "-shm", "-journal"} {
+		if err := os.WriteFile(dest+sfx, []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.e.restoreSQLite(context.Background(), r); err != nil {
+		t.Fatalf("restoreSQLite: %v", err)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatalf("restored database missing: %v", err)
+	}
+	if !bytes.Equal(got, db) {
+		t.Fatal("restored database content differs from the archived one")
+	}
+	st, err := os.Stat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o640 {
+		t.Errorf("restored mode = %v, want 0640", st.Mode().Perm())
+	}
+	for _, sfx := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Stat(dest + sfx); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("sidecar %s survived the restore: %v", sfx, err)
+		}
+	}
+	if f.e.extracting[r.Source.ID] {
+		t.Error("extraction guard still set after a successful restore")
+	}
+	if st := f.journal(); len(st.Extracting) != 0 {
+		t.Errorf("journal still lists %v as extracting", st.Extracting)
+	}
+}
+
+func TestRestoreSQLiteCollationFallback(t *testing.T) {
+	db := sqliteDB(t)
+	f := newFixture(t)
+	f.withTmp()
+	f.e.opts = Options{Root: filepath.Join(f.dir, "root"), Overwrite: true}
+	r := f.sqliteResult(db)
+	f.writeScript("sqlite3", "#!/bin/sh\necho 'Error: in prepare, no such collation sequence: unicase (1)' >&2\nexit 1\n")
+	t.Setenv("PATH", f.bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if err := f.e.restoreSQLite(context.Background(), r); err != nil {
+		t.Fatalf("unsupported collation aborted the restore: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.e.opts.Root, "srv/data/app.db")); err != nil {
+		t.Fatalf("restored database missing: %v", err)
+	}
+	if !strings.Contains(f.out.String(), "WARNING: sqlite quick_check skipped for ") {
+		t.Errorf("missing warning in output:\n%s", f.out.String())
+	}
+	joined := strings.Join(f.e.warnings, "\n")
+	if !strings.Contains(joined, "unsupported custom collation") {
+		t.Errorf("warnings do not mention the collation: %v", f.e.warnings)
+	}
+}
+
+func TestRestoreSQLiteRealCorruptionAborts(t *testing.T) {
+	f := newFixture(t)
+	f.withTmp()
+	f.e.opts = Options{Root: filepath.Join(f.dir, "root"), Overwrite: true}
+	r := f.sqliteResult([]byte("this is not a sqlite database"))
+	f.writeScript("sqlite3", "#!/bin/sh\necho 'Error: in prepare, database disk image is malformed (11)' >&2\nexit 11\n")
+	t.Setenv("PATH", f.bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	err := f.e.restoreSQLite(context.Background(), r)
+	if err == nil || !strings.Contains(err.Error(), "failed quick_check") {
+		t.Fatalf("corrupt database was accepted: %v", err)
+	}
+	if f.e.extracting[r.Source.ID] {
+		t.Error("a failed integrity check must not journal an extraction")
+	}
+}
+
+func TestRestoreSQLiteCollationWithCorruptFileAborts(t *testing.T) {
+	f := newFixture(t)
+	f.withTmp()
+	f.e.opts = Options{Root: filepath.Join(f.dir, "root"), Overwrite: true}
+	r := f.sqliteResult([]byte("definitely not the sqlite magic"))
+	f.writeScript("sqlite3", "#!/bin/sh\necho 'Error: unknown collation: unicase' >&2\nexit 1\n")
+	t.Setenv("PATH", f.bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	err := f.e.restoreSQLite(context.Background(), r)
+	if err == nil || !strings.Contains(err.Error(), "missing SQLite header") {
+		t.Fatalf("file without a SQLite header was accepted: %v", err)
+	}
+}
+
+func TestRestoreSQLiteGuardStaysSetOnFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr string
+		break_  func(t *testing.T, dest string)
+	}{
+		{
+			name:    "rename fails",
+			wantErr: "rename",
+			break_: func(t *testing.T, dest string) {
+				if err := os.MkdirAll(filepath.Join(dest, "keep"), 0o755); err != nil { // a non-empty directory cannot be replaced
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:    "sidecar removal fails",
+			wantErr: "-wal",
+			break_: func(t *testing.T, dest string) {
+				if err := os.MkdirAll(filepath.Join(dest+"-wal", "keep"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := sqliteDB(t)
+			f := newFixture(t)
+			f.withTmp()
+			f.e.opts = Options{Root: filepath.Join(f.dir, "root"), Overwrite: true}
+			r := f.sqliteResult(db)
+			dest := filepath.Join(f.e.opts.Root, "srv/data/app.db")
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tc.break_(t, dest)
+
+			err := f.e.restoreSQLite(context.Background(), r)
+			if err == nil {
+				t.Fatal("restoreSQLite reported success although the destructive step failed")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("failure came from %q, expected the %q step: %v", err, tc.wantErr, err)
+			}
+			if !f.e.extracting[r.Source.ID] {
+				t.Error("extraction guard was cleared although the restore did not finish")
+			}
+			if st := f.journal(); !slices.Contains(st.Extracting, r.Source.ID) {
+				t.Errorf("journal did not record the interrupted extraction: %+v", st)
+			}
+		})
+	}
+}
+
+// ---- GK-10: restoreDB ----
+
+func (f *fixture) redisResult() model.SourceResult {
+	f.t.Helper()
+	meta := mustJSON(f.t, map[string]any{"source_id": "db-redis", "kind": "redis", "entry": "dump.rdb"})
+	rec := f.archive("databases/redis1/dump.rdb.tar.gz", tarGz(f.t,
+		gzEntry{"meta.json", meta},
+		gzEntry{"dump.rdb", []byte("REDIS0011")},
+	))
+	return model.SourceResult{
+		Source: model.Source{
+			ID: "db-redis", Kind: model.KindRedis, Name: "redis1",
+			Container: "redis1", DBType: "redis", DBName: "0",
+		},
+		Archive: rec,
+	}
+}
+
+func (f *fixture) redisInspect() {
+	f.t.Helper()
+	doc := []map[string]any{{
+		"Id":              "cid",
+		"Name":            "/redis1",
+		"Image":           "sha256:image",
+		"State":           map[string]any{"Running": false, "Status": "exited"},
+		"Config":          map[string]any{"Image": "redis:7", "Env": []string{}, "Cmd": []string{}, "Entrypoint": []string{}, "Labels": map[string]string{}},
+		"HostConfig":      map[string]any{"RestartPolicy": map[string]string{"Name": ""}},
+		"NetworkSettings": map[string]any{"Networks": map[string]any{}},
+		"Mounts":          []any{},
+	}}
+	if err := os.WriteFile(os.Getenv("FAKE_DOCKER_INSPECT"), mustJSON(f.t, doc), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func TestRestoreDBGuard(t *testing.T) {
+	t.Run("clears on success", func(t *testing.T) {
+		f := newFixture(t)
+		f.withTmp()
+		f.redisInspect()
+		r := f.redisResult()
+		if err := f.e.restoreDB(context.Background(), r); err != nil {
+			t.Fatalf("restoreDB: %v", err)
+		}
+		if f.e.extracting[r.Source.ID] {
+			t.Error("extraction guard still set after a successful restore")
+		}
+		if st := f.journal(); len(st.Extracting) != 0 {
+			t.Errorf("journal still lists %v as extracting", st.Extracting)
+		}
+	})
+
+	t.Run("stays set when the restore fails", func(t *testing.T) {
+		f := newFixture(t)
+		f.withTmp()
+		f.redisInspect()
+		r := f.redisResult()
+		t.Setenv("FAKE_DOCKER_CP_FAIL", "1")
+		if err := f.e.restoreDB(context.Background(), r); err == nil {
+			t.Fatal("restoreDB reported success although docker cp failed")
+		}
+		if !f.e.extracting[r.Source.ID] {
+			t.Error("extraction guard was cleared although the restore failed")
+		}
+		if st := f.journal(); !slices.Contains(st.Extracting, r.Source.ID) {
+			t.Errorf("journal did not record the interrupted extraction: %+v", st)
+		}
+	})
+}
+
+// ---- dependency ordering ----
+
+func TestTopoOrder(t *testing.T) {
+	got := topo([]string{"api", "web", "db"}, map[string][]string{
+		"api": {"web"},
+		"web": {"db"},
+	})
+	if want := []string{"db", "web", "api"}; !slices.Equal(got, want) {
+		t.Fatalf("topo = %v, want %v", got, want)
+	}
+	// A cycle must not hang or duplicate names, and the result stays deterministic.
+	cyc := topo([]string{"a", "b"}, map[string][]string{"a": {"b"}, "b": {"a"}})
+	if len(cyc) != 2 || !slices.Contains(cyc, "a") || !slices.Contains(cyc, "b") {
+		t.Fatalf("cyclic topo = %v", cyc)
+	}
+	if again := topo([]string{"a", "b"}, map[string][]string{"a": {"b"}, "b": {"a"}}); !slices.Equal(cyc, again) {
+		t.Fatalf("topo is not deterministic: %v vs %v", cyc, again)
+	}
+}
+
+// ---- GK-01 / GK-07: a read-only dry run without a logger or a temp dir ----
+
+func TestDryRunWithoutLogOrTmp(t *testing.T) {
+	f := newFixture(t)
+	rec := f.archive("recovery/files-src-files.tar.gz", tarGz(t, gzEntry{"srv/app/a.txt", []byte("a")}))
+	man := model.Manifest{
+		SchemaVersion: 1, FormatVersion: 1, GokupperVersion: "test",
+		SetID: testSetID, Hostname: "host", OS: "linux", Arch: goarch(),
+		CreatedAt: time.Now().UTC(), FinishedAt: time.Now().UTC(), Complete: true,
+		Results: []model.SourceResult{{
+			Source:  model.Source{ID: "src-files", Kind: model.KindFiles, Name: "app", State: model.StateDetected, Path: "/srv/app", Files: []string{"/srv/app/a.txt"}},
+			Archive: rec,
+		}},
+		RestoreOrder: []string{"src-files"},
+	}
+	mb := mustJSON(t, man)
+	kb := mustJSON(t, repo.Checksums{Files: map[string]repo.FileSum{rec.Path: {SHA256: rec.SHA256, Size: rec.Size}}})
+	cb := mustJSON(t, model.Complete{
+		SetID: testSetID, CompletedAt: time.Now().UTC(),
+		ManifestSHA256: repo.Sum(mb), ChecksumsSHA: repo.Sum(kb),
+		ArchiveCount: 1, TotalSize: rec.Size,
+	})
+	f.writeSetFile(repo.MarkerName, mustJSON(t, repo.Marker{SetID: testSetID, Created: time.Now().UTC(), Tool: "gokupper test"}))
+	f.writeSetFile(repo.ManifestName, mb)
+	f.writeSetFile(repo.ChecksumName, kb)
+	f.writeSetFile(repo.CompleteName, cb)
+
+	// A dry run must work with no logger, no temp dir and no status tracker.
+	f.e.Log, f.e.Tmp, f.e.Status = nil, nil, nil
+	root := filepath.Join(f.dir, "drill")
+	err := f.e.Run(context.Background(), Options{DryRun: true, SetID: testSetID, Root: root})
+	if err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	out := f.out.String()
+	if !strings.Contains(out, "RESTORE PLAN") {
+		t.Errorf("plan was not printed:\n%s", out)
+	}
+	if !strings.Contains(out, "rebased under --root "+root) {
+		t.Errorf("plan does not mention the rebased Compose paths:\n%s", out)
+	}
+	for _, p := range []string{f.home, filepath.Join(f.home, "state"), filepath.Join(f.home, "tmp"), filepath.Join(f.home, "logs")} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a dry run created %s (err=%v)", p, err)
+		}
+	}
+}
+
+// ---- GK-08: --install-deps uses the detected manager and re-probes its result ----
+
+func TestInstallDepsUsesDetectedManagerAndReprobes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		aptExit string
+		wantErr string
+	}{
+		{"installation fails", "1", "package installation failed"},
+		{"tools still missing afterwards", "0", "still missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			rec := f.archive("recovery/files-src-files.tar.gz", tarGz(t, gzEntry{"srv/app/a.txt", []byte("a")}))
+			f.e.cs = &repo.Checksums{Files: map[string]repo.FileSum{rec.Path: {SHA256: rec.SHA256, Size: rec.Size}}}
+			f.e.opts = Options{InstallDeps: true, FilesOnly: true, Root: "/", Overwrite: true}
+
+			argvLog := filepath.Join(f.dir, "apt.argv")
+			f.writeScript("apt-get", "#!/bin/sh\nprintf '%s\\n' \"$*\" > \""+argvLog+"\"\nexit "+tc.aptExit+"\n")
+			f.writeScript("apt-cache", "#!/bin/sh\nexit 1\n")
+			// A PATH without tar makes the dependency check fail; the helpers the
+			// fake rclone needs are shimmed in explicitly.
+			shim := filepath.Join(f.dir, "shim")
+			if err := os.MkdirAll(shim, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, tool := range []string{"basename", "stat", "cat"} {
+				real, err := exec.LookPath(tool)
+				if err != nil {
+					t.Skipf("%s is not available", tool)
+				}
+				if err := os.Symlink(real, filepath.Join(shim, tool)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", shim+string(os.PathListSeparator)+f.bin)
+
+			srcs := []model.SourceResult{{Source: model.Source{ID: "src-files", Kind: model.KindFiles, Name: "app", Path: "/srv/app"}, Archive: rec}}
+			err := f.e.preflight(context.Background(), srcs)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("preflight = %v, want an error containing %q", err, tc.wantErr)
+			}
+			out := f.out.String()
+			if !strings.Contains(out, "detected package manager: apt-get") {
+				t.Errorf("detected package manager was not reported:\n%s", out)
+			}
+			if !strings.Contains(out, "installing packages: tar") {
+				t.Errorf("installed packages were not reported:\n%s", out)
+			}
+			argv, err := os.ReadFile(argvLog)
+			if err != nil {
+				t.Fatalf("apt-get was not called: %v", err)
+			}
+			if got := strings.TrimSpace(string(argv)); got != "install -y tar" {
+				t.Errorf("apt-get argv = %q, want %q", got, "install -y tar")
+			}
+		})
+	}
+}

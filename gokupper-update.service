@@ -1,0 +1,16 @@
+[Unit]
+Description=Gokupper self-update
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/gokupper
+ExecStart=/opt/gokupper/gokupper update --yes --wait 30m
+User=root
+Nice=10
+IOSchedulingClass=idle
+Restart=no
+# exit code 3 = update available when using `update --check`
+SuccessExitStatus=0 3
+TimeoutStartSec=45min

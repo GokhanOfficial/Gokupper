@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly Gokupper self-update check
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+RandomizedDelaySec=3600
+Unit=gokupper-update.service
+
+[Install]
+WantedBy=timers.target

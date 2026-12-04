@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly Gokupper backup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+RandomizedDelaySec=0
+Unit=gokupper.service
+
+[Install]
+WantedBy=timers.target

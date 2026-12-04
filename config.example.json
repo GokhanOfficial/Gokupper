@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "rclone": {
+    "remote": "gokupper-crypt:",
+    "path": "gokupper",
+    "config_file": "",
+    "allow_unencrypted_remote": false,
+    "extra_flags": []
+  },
+  "discovery": { "docker": true, "sqlite": true, "probe_databases": true, "save_custom_images": true },
+  "host_dirs": [
+    { "path": "/srv/apps", "mode": "per-child" }
+  ],
+  "system_paths": [
+    "/etc/docker", "/etc/systemd/system", "/etc/cron.d", "/etc/crontab", "/var/spool/cron",
+    "/etc/nginx", "/etc/caddy", "/etc/letsencrypt", "/etc/ufw", "/etc/nftables.conf",
+    "/etc/iptables", "/etc/fstab", "/etc/hosts", "/etc/ssh/sshd_config"
+  ],
+  "exclude": {
+    "dirnames": ["node_modules", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next/cache"],
+    "paths": ["/opt/gokupper/tmp"],
+    "projects": {}
+  },
+  "containers": { "include": [], "exclude": [] },
+  "volumes": { "include": [], "exclude": [] },
+  "sqlite": {
+    "roots": ["/srv/apps"],
+    "skip_dirs": ["node_modules", ".git", "__pycache__", ".venv", ".cache", ".npm", ".cargo", "venv"],
+    "locked_fallback": "fail"
+  },
+  "databases": [],
+  "strategies": [],
+  "gzip_level": 1,
+  "retention": {
+    "daily": 7,
+    "weekly": 4,
+    "monthly": 6,
+    "partial_daily": 7,
+    "incomplete_keep_max": 3,
+    "incomplete_max_age_days": 7
+  },
+  "timeouts": { "archive_seconds": 21600, "retries": 2, "backoff_seconds": 5, "sqlite_busy_seconds": 300 },
+  "max_concurrent": 1,
+  "min_free_disk_mb": 1024,
+  "restore": { "install_packages": false, "apply_system_config": false, "health_timeout_seconds": 120 },
+  "schedule": { "on_calendar": "*-*-* 03:00:00" },
+  "status_history": 20,
+  "update": {
+    "enabled": false,
+    "repo": "",
+    "channel": "stable",
+    "on_calendar": "*-*-* 04:30:00",
+    "allow_prerelease": false
+  }
+}

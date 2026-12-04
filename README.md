@@ -1,0 +1,592 @@
+# Gokupper
+
+Automated backup and disaster recovery for a single Linux host running Docker.
+One static binary with no runtime dependencies and no third-party Go modules:
+it discovers what is worth protecting, streams it to an encrypted rclone
+remote, and can rebuild the host from that remote.
+
+Gokupper is built around two rules that shape the whole design:
+
+- **A backup you cannot restore is not a backup.** Every archive is checksummed
+  on upload and re-verified on restore. A set is only marked complete, and only
+  promoted to `latest.json`, once every required source succeeded.
+- **Never lie about failure.** A run that lost a source exits non-zero and stays
+  out of `latest.json`, so the previous good set keeps serving restores.
+
+Contents: [Architecture](#architecture) ·
+[What gets backed up](#what-gets-backed-up) ·
+[Requirements](#requirements) ·
+[Quick start](#quick-start) ·
+[CLI reference](#cli-reference) ·
+[Configuration](#configuration) ·
+[Disaster recovery](#disaster-recovery) ·
+[Security model](#security-model) ·
+[Monitoring](#monitoring) ·
+[Building from source](#building-from-source)
+
+## Architecture
+
+```
+                 ┌──────────────────────────────────────────────────────────┐
+ config.json     │  discover     dump/archive        verify      publish    │
+ (policy only)   │  ────────     ────────────        ──────      ───────    │
+      │          │  containers → pg_dump / tar ─┐               │          │
+      ▼          │  volumes    → tar (stream)   ├─ sha256 ─ rclone ─► remote
+ gokupper ──────►│  bind mounts→ tar (stream)   │    on the fly            │
+   backup        │  sqlite     → .backup / copy ├─ manifest.json           │
+                 │  host paths → tar (stream)   │  checksums.json          │
+                 │  system cfg → tar            ┘  complete.json           │
+                 └──────────────────────────────────────────────────────────┘
+                                     │
+                              exit 0 = complete set published to latest.json
+                              exit 3 = run finished, set incomplete (not published)
+                              exit 1 = fatal error, previous set untouched
+```
+
+Nothing is staged to local disk by default: tar streams into rclone, so a
+multi-gigabyte volume never needs the same amount of free local space. Only
+database dumps and a small amount of staging use `<home>/tmp`, which is created
+`0700` and cleaned after each run.
+
+### Repository layout on the remote
+
+```
+<rclone.path>/
+├── latest.json                          hint only: the newest *valid* complete set
+└── sets/
+    └── 2025-12-05T031500.123456789Z-9f2c1e.../
+        ├── .gokupper-set                marker written at the start of the run
+        ├── complete.json                written last; makes the set restorable
+        ├── manifest.json                what was backed up, per source
+        ├── checksums.json               sha256 + size of every archive
+        ├── recovery/                    docker inventory, config, system config
+        ├── postgresql/  mongodb/  mysql/  redis/  sqlite/
+        ├── volumes/  images/  projects/
+```
+
+`latest.json` is never trusted on its own: restore re-reads the manifest and
+checksums of any set it resolves and falls back to scanning for the newest valid
+set if the hint is stale, corrupt or points at an incomplete run.
+
+## What gets backed up
+
+Everything is discovered automatically and can be narrowed by config keys; you
+do not have to list your containers.
+
+| Source | How it is captured |
+| ------ | ------------------ |
+| Docker containers | image reference, env, ports, mounts, restart policy, labels |
+| Docker volumes | streamed as tar, optionally stopped first for consistency |
+| Bind mounts | streamed as tar from their host paths |
+| PostgreSQL | `pg_dump` logical dump per database, plus globals/roles |
+| MySQL / MariaDB | `mysqldump` per database, plus users/grants |
+| MongoDB | `mongodump` per database |
+| Redis / Valkey | `BGSAVE` + RDB/AOF copy, or an explicit `SAVE` |
+| SQLite | `.backup` of each detected file, or a locked-file fallback copy |
+| Host directories | `per-child` (one archive per top-level project) or `whole` |
+| System configuration | `/etc/docker`, systemd units, cron, reverse proxy, firewall, sshd |
+| Custom images | locally built images that cannot be pulled again |
+
+Each source is classified before the run: `protected`, `excluded`,
+`requires-config`, `unsupported` or `failed`. A **required** source that fails
+makes the set incomplete; an optional one is recorded as a warning.
+
+## Requirements
+
+- Linux amd64 or arm64.
+- GNU tar with `--acls`/`--xattrs` (GNU tar ≥ 1.27). ACL/xattr support is only
+  warned about, never assumed.
+- `rclone` ≥ 1.60 on `PATH`.
+- `docker` CLI when `discovery.docker` is enabled.
+- `sqlite3` when `discovery.sqlite` is enabled; `pg_dump`, `mysqldump` or
+  `mongodump` only for the database types you actually run — each is reached
+  through `docker exec` when the server lives in a container.
+- A systemd host (units are provided; the binary itself does not need systemd).
+
+## Quick start
+
+### From a release tarball
+
+```bash
+# pick the archive for your architecture, verify, install
+sha256sum --check SHA256SUMS
+mkdir -p /tmp/gokupper-dist
+tar xzf gokupper-linux-amd64.tar.gz -C /tmp/gokupper-dist
+sudo /tmp/gokupper-dist/install.sh /tmp/gokupper-dist/gokupper
+```
+
+The installer is idempotent: it never overwrites an existing
+`/opt/gokupper/config.json` and never touches the remote. If `config.json` was
+just created from the example it stops and asks you to configure the remote
+first — deliberately, so a fresh install cannot start failing nightly runs.
+
+Then:
+
+```bash
+sudo editor /opt/gokupper/config.json     # set rclone.remote (a crypt remote)
+sudo /opt/gokupper/gokupper apply-config  # validate config, enable gokupper.timer
+sudo /opt/gokupper/gokupper doctor        # tools, Docker, remote, disk, coverage
+sudo /opt/gokupper/gokupper backup --dry-run
+sudo /opt/gokupper/gokupper backup        # first real run
+```
+
+### From source
+
+```bash
+git clone https://github.com/GokhanOfficial/Gokupper.git
+cd Gokupper
+make build              # ./gokupper, static, version stamped from git
+sudo ./install.sh ./gokupper
+```
+
+## CLI reference
+
+```
+gokupper <command> [options]
+```
+
+Global behaviour: every command loads `/opt/gokupper/config.json` (or
+`$GOKUPPER_HOME/config.json`), redacts credentials from all output, and treats
+`SIGINT`/`SIGTERM` as a request to stop cleanly rather than to abort a partially
+written archive.
+
+Exit codes for `backup`:
+
+| Code | Meaning |
+| ---- | ------- |
+| 0 | Set completed and was published to `latest.json` |
+| 3 | Run finished but the set is incomplete; `latest.json` is unchanged |
+| 1 | Fatal error before or during the run; previous set untouched |
+
+### `backup`
+
+```
+gokupper backup [--dry-run] [--source ID] [--ignore-journal]
+```
+
+Creates a full backup set, applies retention, and writes `status.json`.
+
+- `--dry-run` prints the plan without writing anything: no status update, no
+  lock, no log, no permission change on `config.json`.
+- `--source ID` (repeatable) backs up only the listed sources. This creates a
+  **partial** set under `partial/` that never updates `latest.json`, so it
+  cannot displace a complete set as the restore target, while still being
+  restorable with `restore --set <id>` and pruned by `retention.partial_daily`.
+- `--ignore-journal` clears a stale `state/run.json` recovery journal if an
+  interrupted run cannot be recovered automatically.
+
+A run holds `<home>/state/gokupper.lock`; a second concurrent run fails fast
+instead of interleaving on the remote. Sets left behind by a killed run are
+detected on the next run and cleaned up without touching finished sets.
+
+### `discover`
+
+```
+gokupper discover [--json] [--no-probe]
+```
+
+Prints what would be protected and why anything is skipped. `--no-probe` skips
+database connections (config-only classification). `--json` is meant for
+scripting.
+
+### `restore`
+
+```
+gokupper restore [--latest] [--set ID] [--source ID] [--dry-run] [--resume]
+                 [--remote R] [--path P] [--rclone-config FILE]
+                 [--yes] [--install-deps] [--files-only] [--overwrite]
+                 [--root DIR]
+```
+
+Disaster recovery from the newest valid complete set by default.
+
+- `--set ID` restores a specific set (full or partial) instead of `latest`.
+- `--source ID` restores only one source (files only for that source).
+- `--dry-run` shows the phase plan and what would be written without creating
+  local `state/`, `logs/`, or `tmp/` directories.
+- `--resume` continues an interrupted restore, skipping sources already done.
+  If an extraction, SQLite replacement, or database import was interrupted
+  mid-flight, `--resume` refuses to proceed silently until you inspect and pass
+  `--overwrite`.
+- `--remote` / `--path` / `--rclone-config` point the restore at a different
+  remote, repository path, or rclone config. If the configured remote is empty,
+  Gokupper asks interactively (unless the shell is not a TTY).
+- `--yes` skips the confirmation prompt; `--install-deps` installs missing tools
+  (including Docker Compose v2) via the host package manager (`apt-get`, `dnf`,
+  `yum`, `zypper`, or `pacman`); `--files-only` skips every Docker phase.
+- `--overwrite` replaces existing files. Without it existing files are kept,
+  which is the safe default on a live system.
+- `--root DIR` extracts file archives and rebases Docker Compose paths under
+  `DIR` instead of `/` (for safe rehearsal or staging).
+
+### `list`, `status`, `verify`
+
+```
+gokupper list
+gokupper status
+gokupper verify [--latest] [--set ID] [--quick]
+```
+
+`list` shows every set with its state (`complete`, `INCOMPLETE`, `INVALID`) and
+marks the current `latest`. `status` prints `status.json`. `verify` re-downloads
+each archive of a set and compares its sha256 (`--quick` compares size only);
+a successful full verify also records `last_restore_test_at`.
+
+### `retention`
+
+```
+gokupper retention [--dry-run]
+```
+
+Applies the grandfather-father-son policy plus the partial and incomplete-set
+limits documented under [`retention`](#retention). It always keeps the latest
+complete set, protects the newest incomplete set while younger than 24 hours,
+and never deletes objects it does not recognise as Gokupper sets. `--dry-run`
+prints the plan.
+
+### `doctor`
+
+```
+gokupper doctor
+```
+
+Preflight plus a discovery pass: tar and ACL support, rclone and remote
+reachability, remote encryption, remote capacity, Docker, sqlite3, free disk,
+config validity, and every source that needs attention. Fatal checks fail; the
+rest warn. Run it after every config change.
+
+### `apply-config`
+
+```
+gokupper apply-config
+```
+
+Writes `schedule.on_calendar` from `config.json` into
+`/etc/systemd/system/gokupper.timer.d/schedule.conf` and enables
+`gokupper.timer`. Also manages `gokupper-update.timer` and its `schedule.conf`
+drop-in according to `update.enabled` and `update.on_calendar`.
+
+### `update`
+
+```
+gokupper update [--check] [--dry-run] [--version TAG] [--force] [--yes]
+                [--repo OWNER/REPO] [--channel stable|prerelease]
+                [--prefix DIR] [--wait DURATION]
+```
+
+Self-update from GitHub Releases (pure Go stdlib, zero third-party modules).
+
+- Resolves the target release, downloads `gokupper-linux-<arch>` and the same
+  release's `SHA256SUMS`, verifies the SHA-256 digest before `chmod` or
+  execution, runs `<new> version` as a self-check, acquires `gokupper.lock` so
+  updates never race an active backup or restore, keeps `gokupper.prev` for
+  rollback, and atomically swaps the binary.
+- `--check` reports current and latest version without downloading (exits `3`
+  when an update is available, `0` when up to date).
+- `--dry-run` downloads and verifies SHA-256 without taking locks, writing
+  files, or executing downloaded code.
+- `--version TAG` installs a specific release tag (explicit downgrades allowed);
+  `--force` overrides dev-build, equal-version, or downgrade refusals.
+- `--yes` skips confirmation (used by `gokupper-update.service`).
+- `--repo`, `--channel`, `--prefix`, and `--wait` override the GitHub
+  repository, release channel, install directory, and lock-wait timeout.
+- Set `GITHUB_TOKEN` if updating from a private repository or to avoid
+  unauthenticated GitHub API rate limits (the token is strictly scoped to the
+  API host and never forwarded to CDN redirects).
+
+### `version`, `help`
+
+```
+gokupper version      # "gokupper 1.1.0"; "dev" for untagged builds
+gokupper help
+```
+
+## Configuration
+
+`/opt/gokupper/config.json`, mode `0600`, unknown keys rejected. Missing keys
+keep their defaults; the shipped `config.example.json` is a starting point, not
+a requirement. Run `gokupper doctor` after editing.
+
+Top-level keys:
+
+| Key | Type | Meaning |
+| --- | ---- | ------- |
+| `schema_version` | int | Config schema, currently `1` |
+| `rclone` | object | Remote, path, encryption policy |
+| `discovery` | object | Which discovery passes to run |
+| `host_dirs` | array | Host directories to archive |
+| `system_paths` | array | Absolute paths of system config to archive |
+| `exclude` | object | Dirnames, absolute paths, per-project paths |
+| `containers` | object | `include` / `exclude` name filters |
+| `volumes` | object | `include` / `exclude` name filters |
+| `sqlite` | object | Where to look for SQLite, lock behaviour |
+| `databases` | array | Per-container database overrides |
+| `strategies` | array | Consistency strategies (`stop`) |
+| `gzip_level` | int | 1..9, default 1 (throughput over ratio) |
+| `retention` | object | GFS policy and incomplete-set limits |
+| `timeouts` | object | Archive, retry and lock timeouts |
+| `max_concurrent` | int | Parallel archive jobs |
+| `min_free_disk_mb` | int | Abort before running out of local space |
+| `restore` | object | Restore-time package/health behaviour |
+| `schedule` | object | `on_calendar`, applied by `apply-config` |
+| `status_history` | int | Runs kept in `status.json` history |
+| `update` | object | Self-update policy and schedule |
+
+### `rclone`
+
+| Key | Default | Meaning |
+| --- | ------- | ------- |
+| `remote` | `""` | rclone remote, e.g. `gokupper-crypt:`. Empty means unconfigured |
+| `path` | `gokupper` | Repository directory inside the remote |
+| `config_file` | `""` | rclone config path; empty uses rclone's default |
+| `allow_unencrypted_remote` | `false` | Permit a non-crypt remote (testing only) |
+| `extra_flags` | `[]` | Extra flags appended to every rclone invocation, e.g. `["--bwlimit","8M","--transfers","4"]` |
+
+A non-`crypt` remote is a fatal preflight failure unless
+`allow_unencrypted_remote` is true — backups contain `.env` files and keys.
+
+### `discovery`
+
+`docker`, `sqlite`, `probe_databases` (connect to classify instances),
+`save_custom_images` (keep locally built images that cannot be pulled).
+
+### `host_dirs`
+
+Array of `{ "path": "/abs/path", "mode": "per-child" | "whole" }`.
+`per-child` gives each top-level child its own archive (better for many
+projects, lets a single project be restored alone); `whole` archives the
+directory as one unit.
+
+### `exclude`
+
+- `dirnames`: matched at any depth, e.g. `node_modules`, `__pycache__`.
+  Deliberately generic names such as `data` or `config` are rejected — they hide
+  real data; use `paths` instead.
+- `paths`: absolute paths to skip.
+- `projects`: per project directory basename, a list of paths relative to it.
+
+### `containers` / `volumes`
+
+`{"include": [], "exclude": []}` name filters. When `include` is non-empty only
+listed names are considered; `exclude` wins otherwise. Including a volume in
+`volumes.include` forces it even if it looks like a cache volume.
+
+### `sqlite`
+
+| Key | Default | Meaning |
+| --- | ------- | ------- |
+| `roots` | `[]` | Directories scanned for `*.db` / `*.sqlite*` |
+| `skip_dirs` | see example | Directory names never descended into |
+| `locked_fallback` | `"fail"` | `""`/`"fail"` fails a locked database after `timeouts.sqlite_busy_seconds` (capped to 10s when an exclusive lock blocks even readers); `"copy"` falls back to a byte copy only when `-wal` and `-journal` are absent or empty, recording a warning |
+
+Use `"copy"` only for databases you cannot make quiescent; a `.backup` taken by
+`sqlite3` is always the preferred path.
+
+### `databases[]`
+
+Per-container overrides, discovered values otherwise:
+
+```json
+{ "container": "app-db", "user": "app", "password_file": "/etc/gokupper/app-db.pass",
+  "database": "app", "auth_database": "admin", "skip": false, "force": false }
+```
+
+| Key | Meaning |
+| --- | ------- |
+| `container` | Container name this override applies to |
+| `user`, `password`, `password_file` | Credentials; prefer `password_file` so secrets stay out of `config.json` |
+| `database`, `auth_database` | Database and auth database when they cannot be discovered |
+| `skip` | Never back this instance up (e.g. a cache-only Redis) |
+| `force` | Back up a source that is skipped by default, e.g. a Redis with no persistence configured |
+
+### `strategies[]`
+
+```json
+{ "container": "app", "action": "stop", "allow_stop": true }
+```
+
+Stops the container, archives its volumes and restarts it. A failed stop aborts
+that source without archiving a live volume. A failed restart keeps the container
+in the recovery journal (`state/run.json`) so the next run retries it (up to
+`timeouts.retries + 1` attempts, after which a `MANUAL ACTION REQUIRED` warning is
+logged); containers removed via `docker rm` are dropped cleanly with a warning.
+
+### `retention`
+
+| Key | Default | Meaning |
+| --- | ------- | ------- |
+| `daily` | `7` | Daily sets to keep beyond the weekly/monthly picks |
+| `weekly` | `4` | Weekly sets to keep |
+| `monthly` | `6` | Monthly sets to keep |
+| `partial_daily` | `7` | Partial (single-source) daily sets to keep; `0` keeps none |
+| `incomplete_keep_max` | `3` | Hard cap on how many incomplete sets are retained |
+| `incomplete_max_age_days` | `7` | Incomplete sets older than this are deleted |
+
+Incomplete sets are kept as evidence of failures, bounded by the `incomplete_*`
+keys (the newest incomplete set younger than 24 hours is always protected). The
+latest complete set and anything Gokupper does not recognise are never deleted.
+
+### `timeouts`
+
+| Key | Default | Meaning |
+| --- | ------- | ------- |
+| `archive_seconds` | `21600` | Per-archive limit |
+| `retries` | `2` | rclone retry attempts |
+| `backoff_seconds` | `5` | Base backoff between retries |
+| `sqlite_busy_seconds` | `300` | How long a locked SQLite database is retried before `sqlite.locked_fallback` decides |
+
+### `restore`
+
+`install_packages` (allow installing missing tools via `apt-get`, `dnf`, `yum`, `zypper`, or `pacman`),
+`apply_system_config` (apply archived system configuration, off by default),
+`health_timeout_seconds` (how long to wait for services after restore).
+
+### `schedule`
+
+`{"on_calendar": "*-*-* 03:00:00"}` — a systemd `OnCalendar` expression, written
+into the timer drop-in by `apply-config`.
+
+### `update`
+
+| Key | Default | Meaning |
+| --- | ------- | ------- |
+| `enabled` | `false` | Allow the updater to run on this host |
+| `repo` | `""` | `owner/name` to update from; empty falls back to the repository baked in at build time |
+| `channel` | `"stable"` | `stable` or `prerelease` |
+| `on_calendar` | `"*-*-* 04:30:00"` | Schedule for the update timer |
+| `allow_prerelease` | `false` | Accept pre-release tags |
+
+## Disaster recovery
+
+The scenario: the host is gone, you have a fresh Linux install, the rclone
+config and the crypt password, and nothing else.
+
+1. **Install prerequisites and the binary.**
+
+   ```bash
+   apt-get install -y rclone tar
+   tar xzf gokupper-linux-amd64.tar.gz && ./install.sh ./gokupper
+   ```
+
+2. **Restore `rclone.conf`** to its original path (or pass
+   `--rclone-config FILE` on the command line). Without the crypt password and
+   salt the backups are unreadable — this is the one secret you must hold
+   outside the host.
+
+3. **Point at the remote and inspect.** There is no config yet, so give the
+   remote explicitly:
+
+   ```bash
+   gokupper restore --remote gokupper-crypt: --path gokupper --dry-run
+   ```
+
+   This prints the phases, the set it resolved and what would be written.
+
+4. **Restore files first** if you want to inspect before Docker starts:
+
+   ```bash
+   gokupper restore --remote gokupper-crypt: --path gokupper --files-only --yes
+   ```
+
+   File archives are validated member-by-member (no `..`, no absolute paths, no
+   device nodes) and every archive is checksum-verified before extraction.
+
+5. **Full restore**, including Docker volumes, images and databases:
+
+   ```bash
+   gokupper restore --remote gokupper-crypt: --path gokupper --yes
+   ```
+
+   Phases run in a fixed order: files and system config, Docker images, volumes,
+   databases, then application start. A failed phase stops the run and names the
+   source; services are not declared healthy until their health check passes.
+
+6. **If the restore is interrupted**, re-run with `--resume` to continue where
+   it stopped. If an archive extraction, SQLite replacement, or database import
+   was interrupted mid-flight, Gokupper refuses to resume blindly: inspect the
+   affected target, then re-run with `--resume --overwrite` or restore into a
+   clean destination.
+
+7. **Verify afterwards** and keep verifying:
+
+   ```bash
+   gokupper verify --latest      # checksums of every archive in the newest set
+   gokupper doctor
+   ```
+
+Practical notes:
+
+- Restoring the archived system config on a fresh install is opt-in
+  (`restore.apply_system_config`) because it overwrites sshd, firewall and
+  reverse proxy files. Do the file restore first, inspect, then apply.
+- `--overwrite` is needed to replace existing files; the default keeps them.
+- Application startup failures are recognised as failures, not as success with a
+  healthy-looking log line.
+- A single-source restore (`--source ID`) is a partial set operation: it does not
+  become `latest`, so it cannot become the thing your next disaster recovery
+  starts from.
+
+## Security model
+
+Full detail in [SECURITY.md](SECURITY.md). The short version:
+
+- **Encryption is required.** Only an rclone `crypt` remote is accepted;
+  anything else is a fatal preflight failure unless explicitly allowed for
+  testing.
+- **Secrets are isolated.** `config.json` is policy only and forced to `0600`;
+  database passwords are read from the container and passed through the
+  environment, never logged, and prefer `password_file` over inline passwords.
+  Log output redacts `user:pass@` credentials and `key=value` secrets.
+- **`status.json` is anonymous.** Counters, timings and enum error codes only —
+  no hostnames, paths, remote names or container names. Safe to scrape.
+- **Updates are checksum-verified.** The new binary must match the release's
+  `SHA256SUMS` before it replaces the installed one, and the previous binary is
+  kept for rollback.
+- **The unit runs as root**, because reading volume data and system config
+  requires it. It runs at `Nice=10` with idle IO scheduling to stay out of the
+  way of production services.
+
+## Monitoring
+
+`status.json` (mode `0644`, anonymous counters readable by non-root monitoring agents) is the integration point:
+
+- `state`: `idle` or `running`.
+- `general`: version, `last_result` (`success` / `incomplete` / `failed` /
+  `running`), timestamps, `last_success_age_seconds`, duration, error code
+  counts.
+- `discovery` / `storage` / `performance` blocks: source counts,
+  `coverage_percent`, set and archive counts, remote and local capacity,
+  compression ratio, throughput, peak RSS.
+
+Under systemd, alert on the unit state rather than parsing the file: an
+incomplete backup exits 3 on purpose and is therefore reported as a failed unit.
+
+## Building from source
+
+```bash
+make build       # ./gokupper, static, version stamped from git describe
+make vet         # go vet ./...
+make test        # go test ./... -count=1
+make test-race   # go test -race ./... -count=1
+make dist        # dist/gokupper-linux-{amd64,arm64}, cross-compiled, static
+make clean
+```
+
+Variables:
+
+- `VERSION` — defaults to `git describe --tags --always --dirty`, else `dev`.
+- `UPDATE_REPO` — `owner/name` baked in for the self-updater, default
+  `GokhanOfficial/Gokupper`. Forks should override it.
+
+The binary is pure Go stdlib: `CGO_ENABLED=0`, `-trimpath`, `-s -w`, so a single
+static file per architecture. Dependencies are the host tools listed in
+[Requirements](#requirements) — they are invoked, never vendored.
+
+Tests exist at three levels: unit tests per package, end-to-end tests that run a
+real backup/restore round trip against a local fake remote, and an opt-in Docker
++ PostgreSQL disaster-recovery test (`GOKUPPER_DOCKER_TESTS=1`).
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE). Security reports: see
+[SECURITY.md](SECURITY.md). Changelog: see [CHANGELOG.md](CHANGELOG.md).
