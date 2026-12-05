@@ -355,3 +355,153 @@ func TestPathUsesHome(t *testing.T) {
 		t.Fatalf("Path() = %q", got)
 	}
 }
+
+func TestValidateDBOverridePort(t *testing.T) {
+	cases := []struct {
+		name    string
+		port    int
+		wantErr bool
+	}{
+		{"zero means auto-detect", 0, false},
+		{"non-default port", 5433, false},
+		{"lowest usable port", 1, false},
+		{"highest usable port", 65535, false},
+		{"negative", -1, true},
+		{"above the range", 70000, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Default()
+			c.Databases = []DBOverride{{Container: "app-db", Port: tc.port}}
+			err := c.Validate()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("port %d was accepted", tc.port)
+				}
+				if !strings.Contains(err.Error(), "port") {
+					t.Fatalf("error %q does not mention the port", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("port %d rejected: %v", tc.port, err)
+			}
+			if got := c.Override("app-db"); got == nil || got.Port != tc.port {
+				t.Fatalf("port lost: %+v", got)
+			}
+		})
+	}
+}
+
+func TestValidateDBOverrideSocket(t *testing.T) {
+	c := Default()
+	c.Databases = []DBOverride{{Container: "app-db", Socket: "/run/postgresql/.s.PGSQL.5432"}}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("absolute socket rejected: %v", err)
+	}
+	c.Databases[0].Socket = "/run/db\n.sock"
+	if err := c.Validate(); err == nil {
+		t.Fatal("socket with a newline must be rejected")
+	}
+}
+
+func TestDBOverridePortAndSocketJSON(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	body := `{"schema_version":1,"databases":[{"container":"app-db","port":5433,"socket":"/tmp/.s.PGSQL.5433"}],"gzip_level":1}`
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, _, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := c.Override("app-db")
+	if o == nil || o.Port != 5433 || o.Socket != "/tmp/.s.PGSQL.5433" {
+		t.Fatalf("override = %+v", o)
+	}
+	// Omitted fields must not appear in the serialized form (omitempty).
+	b, err := json.Marshal(Default().Databases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "null" {
+		t.Fatalf("empty databases serialized as %s", b)
+	}
+}
+
+func TestValidateClampsMaxConcurrent(t *testing.T) {
+	cases := []struct{ in, want int }{
+		{0, 1}, {1, 1}, {2, 2}, {16, 16}, {17, 16}, {64, 16}, {10000, 16},
+	}
+	for _, tc := range cases {
+		c := Default()
+		c.MaxConcurrent = tc.in
+		if err := c.Validate(); err != nil {
+			t.Fatalf("max_concurrent %d: %v", tc.in, err)
+		}
+		if c.MaxConcurrent != tc.want {
+			t.Fatalf("max_concurrent %d clamped to %d, want %d", tc.in, c.MaxConcurrent, tc.want)
+		}
+	}
+}
+
+func TestSaveIsAtomicAndPrivate(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "nested")
+	p := filepath.Join(sub, "config.json")
+	// A pre-existing world-readable file must end up 0600 with the new content.
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("{\"stale\":true}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := Default()
+	c.Databases = []DBOverride{{Container: "app-db", Port: 5433, Password: "hunter2"}}
+	if err := c.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := st.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("mode = %o, want 600", perm)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(string(b), "\n") || !strings.Contains(string(b), "hunter2") {
+		t.Fatalf("unexpected content: %q", b)
+	}
+	// The atomic writer must not leave a temporary file behind next to the config.
+	entries, err := os.ReadDir(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "config.json" {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("leftover files next to the config: %v", names)
+	}
+	got, ok, err := Load(p)
+	if err != nil || !ok {
+		t.Fatalf("reload: ok=%v err=%v", ok, err)
+	}
+	if o := got.Override("app-db"); o == nil || o.Port != 5433 || o.Password != "hunter2" {
+		t.Fatalf("round trip lost the override: %+v", o)
+	}
+}
+
+func TestSaveCreatesParentDirectory(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "missing", "config.json")
+	if err := Default().Save(p); err != nil {
+		t.Fatalf("Save must create the parent directory: %v", err)
+	}
+	if st, err := os.Stat(p); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("stat: %v mode %o", err, st.Mode().Perm())
+	}
+}

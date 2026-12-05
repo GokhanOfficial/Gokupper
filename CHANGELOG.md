@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-05
+
+Security and correctness patch release. No configuration changes are required.
+
+### Security
+
+- `safetar` (`ValidateArchive`) now refuses setuid bits, setgid bits on
+  non-directories, `SCHILY.xattr.security.*` PAX xattrs (file capabilities /
+  MAC labels), and FIFOs before extraction; `stream.TarArgs` and `tarExtract`
+  also pass `--xattrs-exclude=security.*` so new backups never record
+  `security.*` xattrs while preserving benign POSIX ACLs and shared `g+s`
+  directories. (Note: existing pre-1.1.1 archives containing setuid/setgid
+  executables, `security.*` xattrs, or FIFOs will now be refused on restore.)
+- `restoreSQLite` validates `Source.Path` and `Meta["volume_relpath"]` against
+  path traversal and masks restored file modes to `0o0777`, so a crafted
+  manifest or `meta.json` cannot write outside the target or set special bits.
+- `GOKUPPER_UPDATE_API_BASE`, the updater's test hook, is now restricted to
+  loopback hosts (`127.0.0.1`, `::1`, `localhost`) and rejects everything else
+  with an explicit error, so a rogue environment variable can never redirect
+  `gokupper update` — or leak `GITHUB_TOKEN` — to an external host.
+- `Config.Save` writes atomically (temp file, `fsync`, rename), so an
+  interrupted `apply-config` can no longer truncate `config.json`.
+- `SECURITY.md` now documents that `0600` is enforced by `Load` (write/active
+  commands) while strictly read-only commands use `LoadReadOnly` and never
+  chmod the file.
+
+### Fixed
+
+- `prepInventory` marshals a snapshot of the discovered sources taken under
+  `r.mu`, removing a data race with worker goroutines that update
+  `Source.State`/`Reason`/`Notes` during stage 0 under `max_concurrent > 1`.
+- SQLite backups read the 100-byte header to distinguish WAL from
+  rollback-journal databases: a blocked `-readonly` reader only caps
+  `.timeout` to 10s on a WAL database (where it proves a permanent exclusive
+  lock), while a rollback-journal database keeps the full
+  `timeouts.sqlite_busy_seconds`, so transient `BEGIN EXCLUSIVE` locks succeed
+  again instead of being misclassified as `DATABASE_LOCKED`.
+- An unknown `backup --source` id now records `BACKUP_FAILED` and finishes the
+  run, instead of leaving `status.json` stuck at `state: "running"`.
+- `storage.last_set_bytes` reports the set that just finished instead of
+  lagging one run behind, and `systemctl show` is bounded by a 5s timeout so a
+  wedged D-Bus can never hang a backup.
+- `backup --ignore-journal` now logs the container IDs that may still be
+  stopped at `MANUAL ACTION REQUIRED` visibility before it discards the
+  journal.
+- MySQL 8 users/grants dumps pass `--raw` to `mysql`, preventing batch mode
+  from escaping binary salt bytes inside `caching_sha2_password` hashes and
+  making `users.sql` cleanly replayable on restore.
+- PostgreSQL `RestoreGlobals` skips `ALTER ROLE`/`ALTER USER ... PASSWORD` for
+  the container's superuser so replaying `globals.sql` no longer overwrites the
+  target cluster's superuser password and locks out subsequent `psql` commands.
+- MongoDB URIs percent-encode spaces as `%20` (instead of `+`) in userinfo,
+  fixing authentication for passwords containing spaces.
+- MySQL, PostgreSQL and Redis honor non-default container ports and sockets
+  (sniffed from container args/env) plus the new `databases[].port` /
+  `databases[].socket` overrides; Redis also falls back to `valkey-cli`.
+- Redis restore clears stale `appendonlydir` and `appendonly.aof*` before RDB
+  import so old AOF state cannot shadow the restored `dump.rdb`, and treats
+  renamed `CONFIG` commands as supported rather than `cache_only`.
+- `restore` preflight fetches remote archive sizes in one recursive
+  `rclone lsjson -R` call instead of one remote RPC per archive, cutting large
+  multi-archive `--dry-run` and preflight checks from tens of minutes to
+  seconds, and fixes the plan header's archive count.
+- `restore --resume --overwrite` now matches the documented contract for an
+  interrupted extraction, SQLite replacement or database import.
+- `restore --install-deps` refreshes the package index (`apt-get update`,
+  `pacman -Sy`) before installing, so a fresh host can install missing tools.
+
+### Changed
+
+- `performance.max_concurrent` is now clamped to a maximum of `16` during config
+  validation.
+- README documents `databases[].port` and `databases[].socket`, the loopback
+  restriction on `GOKUPPER_UPDATE_API_BASE`, and the `--install-deps` index
+  refresh.
+
 ## [1.1.0] - 2026-12-05
 
 First public open-source release. Gokupper is a single static Linux binary (zero
@@ -108,7 +184,8 @@ remote and can rebuild it from scratch.
 - systemd `gokupper.service` / `gokupper.timer` and `apply-config` to sync
   `schedule.on_calendar` into a timer drop-in.
 
-[Unreleased]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/GokhanOfficial/Gokupper/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/GokhanOfficial/Gokupper/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/GokhanOfficial/Gokupper/releases/tag/v1.0.0

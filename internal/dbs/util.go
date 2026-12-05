@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strconv"
 	"strings"
 
+	"gokupper/internal/dockerx"
 	"gokupper/internal/sysutil"
 )
 
@@ -83,4 +85,89 @@ func missingTools(ctx context.Context, e *Env, in *Instance, tools ...string) []
 		}
 	}
 	return miss
+}
+
+// containerArgs returns the container's entrypoint and command tokens, which is
+// where an operator's non-default port / socket ends up.
+func containerArgs(c *dockerx.Container) []string {
+	if c == nil {
+		return nil
+	}
+	return append(append([]string{}, c.Entrypoint...), c.Cmd...)
+}
+
+// sniffFlagInt finds the first numeric value given as "flag <n>" or "flag=<n>".
+// It returns 0 when the flag is absent or its value is not a number.
+func sniffFlagInt(toks []string, flags ...string) int {
+	for i, t := range toks {
+		for _, f := range flags {
+			if t == f && i+1 < len(toks) {
+				if p, err := strconv.Atoi(strings.TrimSpace(toks[i+1])); err == nil {
+					return p
+				}
+			}
+			if v, ok := strings.CutPrefix(t, f+"="); ok {
+				if p, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+					return p
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// sniffFlagValue finds the first value given as "flag <v>" or "flag=<v>".
+func sniffFlagValue(toks []string, flags ...string) string {
+	for i, t := range toks {
+		for _, f := range flags {
+			if t == f && i+1 < len(toks) {
+				if v := strings.TrimSpace(toks[i+1]); v != "" {
+					return v
+				}
+			}
+			if v, ok := strings.CutPrefix(t, f+"="); ok {
+				if v = strings.TrimSpace(v); v != "" {
+					return v
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// sniffSetting finds "key=value" / "key value" passed through a "name" flag
+// (postgres -c port=5433 and -cport=5433 style options).
+func sniffSetting(toks []string, name string) string {
+	for i, t := range toks {
+		if t == "-c" && i+1 < len(toks) {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(toks[i+1]), name+"="); ok {
+				return strings.TrimSpace(v)
+			}
+			continue
+		}
+		if v, ok := strings.CutPrefix(t, "-c"+name+"="); ok {
+			return strings.TrimSpace(v)
+		}
+		if v, ok := strings.CutPrefix(t, "-c="+name+"="); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// atoiPort converts a sniffed setting into a valid TCP port (0 when not a port).
+func atoiPort(s string) int {
+	p, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		return 0
+	}
+	return validPort(p)
+}
+
+// validPort keeps only usable TCP ports (0 meaning "not configured").
+func validPort(p int) int {
+	if p < 1 || p > 65535 {
+		return 0
+	}
+	return p
 }

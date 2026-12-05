@@ -24,9 +24,12 @@ func CPUSeconds() (self, helpers float64, helperMaxRSSKB int64) {
 	return tvSec(a.Utime) + tvSec(a.Stime), tvSec(b.Utime) + tvSec(b.Stime), int64(b.Maxrss)
 }
 
-// NextScheduled asks systemd for the next timer elapse; nil if unknown.
+// NextScheduled asks systemd for the next timer elapse; nil if unknown. The call is bounded so a
+// wedged D-Bus or systemctl can never hang a backup run.
 func NextScheduled() *time.Time {
-	out, err := exec.Command("systemctl", "show", "gokupper.timer", "-p", "NextElapseUSecRealtime", "--value").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "show", "gokupper.timer", "-p", "NextElapseUSecRealtime", "--value").Output()
 	if err != nil {
 		return nil
 	}
@@ -140,13 +143,15 @@ func (r *Runner) reportStatus(ctx context.Context, start time.Time, complete, pa
 	}
 	run := status.Run{Date: start.Format("2006-01-02"), StartedAt: start, FinishedAt: end, Success: complete, Complete: complete && !partial, TotalBytes: total,
 		Archives: archives, SourcesOK: ok, SourcesFailed: failed, DurationSec: dur, Verification: ver, DBTypes: dbTypes}
-	r.fillStorage(ctx)
+	r.fillStorage(ctx, total)
 	_ = r.Status.FinishBackup(status.RunInput{Start: start, End: end, Complete: complete, Partial: partial, Counts: cnt, Run: run, Perf: perf,
 		TmpPeak: r.Tmp.Peak(), NextScheduled: NextScheduled()})
 }
 
-// fillStorage measures repository and remote capacity (unknown values stay null).
-func (r *Runner) fillStorage(ctx context.Context) {
+// fillStorage measures repository and remote capacity (unknown values stay null). total is the
+// size of the set that was just finished: FinishBackup appends its run only after this returns,
+// so reading the last recorded run would report the previous set one run behind (P2).
+func (r *Runner) fillStorage(ctx context.Context, total int64) {
 	st := &r.Status.S.Storage
 	now := time.Now().UTC()
 	st.RemoteReachable = status.PBool(true)
@@ -196,7 +201,5 @@ func (r *Runner) fillStorage(ctx context.Context) {
 	if free, err := sysutil.FreeBytes(r.Tmp.Dir); err == nil {
 		st.LocalFreeBytes = status.PInt64(int64(free))
 	}
-	if n := len(r.Status.S.Runs); n > 0 {
-		st.LastSetBytes = status.PInt64(r.Status.S.Runs[n-1].TotalBytes)
-	}
+	st.LastSetBytes = status.PInt64(total)
 }

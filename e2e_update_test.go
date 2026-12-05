@@ -206,3 +206,47 @@ func TestUpdateRejectsBadRepoAndChannel(t *testing.T) {
 		})
 	}
 }
+
+// TestUpdateRejectsNonLoopbackAPIBASE locks the test hook down: GOKUPPER_UPDATE_API_BASE exists
+// only for a local httptest server, so a rogue value in production must be refused before any
+// request is made (and before GITHUB_TOKEN could be sent anywhere).
+func TestUpdateRejectsNonLoopbackAPIBASE(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go missing")
+	}
+	dir := t.TempDir()
+	exe := buildVersion(t, dir, "1.0.0")
+	home := filepath.Join(dir, "home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		base string
+		host string
+	}{
+		{name: "public host", base: "https://evil.example.com", host: "evil.example.com"},
+		{name: "private address", base: "http://10.0.0.1:8080", host: "10.0.0.1"},
+		{name: "lookalike name", base: "https://localhost.evil.example.com", host: "localhost.evil.example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := []string{"GOKUPPER_HOME=" + home, "GOKUPPER_UPDATE_API_BASE=" + tc.base, "GITHUB_TOKEN=secret-token"}
+			out, code := runExe(t, exe, env, "update", "--check", "--repo", "o/r")
+			if code != 1 {
+				t.Fatalf("exit = %d, want 1\n%s", code, out)
+			}
+			if !strings.Contains(out, "refusing non-loopback host") || !strings.Contains(out, tc.host) {
+				t.Fatalf("non-loopback api base was not rejected with the host name:\n%s", out)
+			}
+			if strings.Contains(out, "secret-token") {
+				t.Fatalf("the token leaked into the error output:\n%s", out)
+			}
+			if ents, err := os.ReadDir(home); err != nil || len(ents) != 0 {
+				t.Fatalf("rejected update wrote to home: %v %v", ents, err)
+			}
+			if v, _ := runExe(t, exe, nil, "version"); !strings.Contains(v, "gokupper 1.0.0") {
+				t.Fatalf("binary changed: %q", v)
+			}
+		})
+	}
+}

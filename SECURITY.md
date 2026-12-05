@@ -68,8 +68,16 @@ store a copy in a password manager.
 | rclone config | `0600` | remote credentials and crypt keys |
 
 - `config.json` is parsed with unknown fields rejected, and its mode is forced
-  back to `0600` on every load. Prefer `password_file` over inline `password`
-  in `databases[]` overrides so credentials never sit in the config at all.
+  back to `0600` by `config.Load`, which every write-capable or active command
+  (`backup`, `restore`, `apply-config`, `update --yes`, …) goes through.
+  Strictly read-only commands (`list`, `status`, `doctor`, `verify --quick`,
+  `--dry-run` modes, `update --check`) use `config.LoadReadOnly`, which parses
+  the file but never mutates its permissions, so inspecting an installation
+  cannot change it. Prefer `password_file` over inline `password` in
+  `databases[]` overrides so credentials never sit in the config at all.
+- `config.json` is written atomically (`sysutil.WriteFileAtomic`: temp file,
+  `fsync`, rename), so an interrupted `apply-config` leaves the previous file
+  intact instead of a truncated one.
 - Database passwords are read from the target container's own environment or
   config, passed to helper tools through environment variables, and registered
   with the logger as literals that must never be printed.
@@ -79,6 +87,24 @@ store a copy in a password manager.
 - Temporary files are created under `0700` directories and removed after each
   run; a restored archive's own ownership and modes are preserved from the
   original files, not from the restore process.
+
+## Archive and restore containment
+
+- `safetar` (`ValidateArchive`), which scans every downloaded archive before
+  `tar` extracts it, refuses setuid bits, setgid bits on non-directories,
+  `SCHILY.xattr.security.*` PAX xattrs (such as Linux file capabilities and
+  SELinux labels), device nodes, and FIFOs; `tarExtract` also passes
+  `--xattrs-exclude=security.*` as defense in depth. A tampered backup
+  therefore cannot smuggle a privilege escalation or blocking special file into
+  a restore while benign POSIX ACLs and shared `g+s` directories still restore
+  cleanly.
+- `restoreSQLite` validates `Source.Path` and `Meta["volume_relpath"]` against
+  path traversal (refusing absolute paths, `..`, or escapes outside the target
+  volume) and masks the restored mode to `0o0777` (owner/group/other permission
+  bits only). A crafted `meta.json` or manifest entry can neither write outside
+  the target nor set special mode bits.
+- Restored archives otherwise keep the ownership and modes recorded in the
+  archive, never those of the restoring process.
 
 ## `status.json` is designed to be safe to export
 
@@ -108,6 +134,13 @@ githubusercontent.com`; the checksum file is fetched over the same channel, so
 this model defends against corrupted downloads and truncated transfers, not
 against a compromised GitHub release. If you need protection against the latter,
 pin a version, build from source, and run with the update timer disabled.
+
+`GOKUPPER_UPDATE_API_BASE` exists only so the end-to-end test suite can point
+the updater at a local `httptest` server. It is accepted for loopback hosts
+(`127.0.0.1`, `::1`, `localhost`) and rejected with an explicit error for every
+other host. A rogue environment variable in production can therefore never
+redirect `gokupper update`, downgrade it to plain HTTP, or send `GITHUB_TOKEN`
+to an external endpoint.
 
 `gokupper update --yes` is what `gokupper-update.timer` runs nightly (opt-in,
 off by default until `update.enabled: true` is applied with `apply-config`).

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -525,5 +526,234 @@ func TestPartialBackupWritesToPartialDirectory(t *testing.T) {
 	}
 	if latest, _, _, err := r.Repo.ResolveLatest(context.Background()); err != nil || latest != first.SetID {
 		t.Fatalf("a partial set changed latest: %q, %v", latest, err)
+	}
+}
+
+// TestPrepInventoryNoDataRace runs prepInventory while sibling stage workers mutate
+// Source.State/Reason/Notes exactly like runStage does (under r.mu). Run it with -race: any read of
+// the live pointers inside inventory.json marshalling is reported as a race (P2-4).
+func TestPrepInventoryNoDataRace(t *testing.T) {
+	r := newRunnerIn(t, t.TempDir())
+	r.Inv = &discover.Inventory{
+		Time:  time.Now().UTC(),
+		Deps:  []discover.Dep{{From: "proj-a", To: "proj-b", Kind: "bind", Why: "fixture"}},
+		Notes: []string{"CONSISTENCY: fixture note"},
+		Sources: []*model.Source{
+			{ID: "proj-a", Kind: model.KindProject, Name: "a", State: model.StateDetected},
+			{ID: "proj-b", Kind: model.KindProject, Name: "b", State: model.StateDetected},
+		},
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, s := range r.Inv.Sources {
+		wg.Add(1)
+		go func(s *model.Source) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				r.mu.Lock()
+				if i%2 == 0 {
+					s.State, s.Reason = model.StateProtected, ""
+				} else {
+					s.State, s.Reason = model.StateFailed, "concurrent failure"
+				}
+				if len(s.Notes) < 64 {
+					s.Note("concurrent note")
+				}
+				r.mu.Unlock()
+			}
+		}(s)
+	}
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+	for i := 0; i < 40; i++ {
+		p, err := r.prepInventory()
+		if err != nil {
+			t.Fatalf("prepInventory: %v", err)
+		}
+		var buf bytes.Buffer
+		if _, err := p.prod(context.Background(), &buf); err != nil {
+			p.cleanup()
+			t.Fatalf("produce inventory archive: %v", err)
+		}
+		p.cleanup()
+		var doc struct {
+			Sources []struct {
+				ID    string `json:"id"`
+				State string `json:"state"`
+			} `json:"sources"`
+		}
+		tr := tar.NewReader(&buf)
+		for {
+			h, err := tr.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("read archive: %v", err)
+			}
+			if h.Name != "inventory.json" {
+				continue
+			}
+			if err := json.NewDecoder(tr).Decode(&doc); err != nil {
+				t.Fatalf("decode inventory.json: %v", err)
+			}
+		}
+		if len(doc.Sources) != 2 {
+			t.Fatalf("inventory.json lists %d sources, want 2", len(doc.Sources))
+		}
+	}
+}
+
+// writeSQLiteFixture writes a minimal SQLite file whose header advertises the requested journal
+// mode: write/read version 2 is WAL, 1 is rollback-journal.
+func writeSQLiteFixture(t *testing.T, path string, wal bool) {
+	t.Helper()
+	h := make([]byte, 4096)
+	copy(h, "SQLite format 3\x00")
+	h[16], h[17] = 0x10, 0x00 // 4096-byte pages
+	if wal {
+		h[18], h[19] = 2, 2
+	} else {
+		h[18], h[19] = 1, 1
+	}
+	if err := os.WriteFile(path, h, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSQLiteRollbackTransientLockUsesFullTimeout proves the busy timeout is only capped on a WAL
+// database. On a rollback-journal database a blocked reader is a transient BEGIN EXCLUSIVE lock,
+// so the full configured sqlite_busy_seconds must survive (P2-1).
+func TestSQLiteRollbackTransientLockUsesFullTimeout(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "timeouts.log")
+	installFakeTool(t, "sqlite3", `for a in "$@"; do
+    case "$a" in
+    .timeout*) echo "$a" >> "$TEST_SQLITE_TIMEOUT_LOG" ;;
+    esac
+done
+last=""
+for a in "$@"; do last="$a"; done
+case "$last" in
+    *schema_version*) echo "Error: database is locked" >&2 ; exit 1 ;;
+    *integrity_check*|*quick_check*) echo ok ; exit 0 ;;
+    ".backup main "*) : > "${last#.backup main }" ; exit 0 ;;
+esac
+exit 1`)
+	t.Setenv("TEST_SQLITE_TIMEOUT_LOG", logPath)
+
+	for _, tc := range []struct {
+		name     string
+		wal      bool
+		wantTime string
+	}{
+		{name: "rollback-journal keeps the configured timeout", wal: false, wantTime: ".timeout 30000"},
+		{name: "wal caps at the exclusive-lock ceiling", wal: true, wantTime: ".timeout 10000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRunnerIn(t, t.TempDir())
+			r.Cfg.Timeouts.SQLiteBusySeconds = 30
+			db := filepath.Join(t.TempDir(), "app.db")
+			writeSQLiteFixture(t, db, tc.wal)
+			if got := isSQLiteWAL(db); got != tc.wal {
+				t.Fatalf("isSQLiteWAL(%s) = %v, want %v", db, got, tc.wal)
+			}
+			if err := os.Remove(logPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			p, err := r.prepSQLite(context.Background(), &model.Source{ID: "sqlite-app", Kind: model.KindSQLite, Path: db})
+			if err != nil {
+				t.Fatalf("prepSQLite: %v", err)
+			}
+			p.cleanup()
+			b, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatalf("fake sqlite3 recorded no timeout: %v", err)
+			}
+			got := strings.TrimSpace(string(b))
+			if !strings.Contains(got, tc.wantTime) {
+				t.Fatalf(".timeout = %q, want %q", got, tc.wantTime)
+			}
+			if tc.wal && strings.Contains(got, "30000") {
+				t.Fatalf("a WAL database must not wait the full busy timeout: %q", got)
+			}
+			if !tc.wal && strings.Contains(got, "10000") {
+				t.Fatalf("a rollback-journal database must not be capped: %q", got)
+			}
+		})
+	}
+}
+
+// TestSQLiteWALHeaderDetection checks the header probe against real files and junk.
+func TestSQLiteWALHeaderDetection(t *testing.T) {
+	dir := t.TempDir()
+	wal := filepath.Join(dir, "wal.db")
+	roll := filepath.Join(dir, "rollback.db")
+	junk := filepath.Join(dir, "junk.db")
+	writeSQLiteFixture(t, wal, true)
+	writeSQLiteFixture(t, roll, false)
+	if err := os.WriteFile(junk, []byte("not a database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !isSQLiteWAL(wal) {
+		t.Fatal("WAL header was not detected")
+	}
+	if isSQLiteWAL(roll) {
+		t.Fatal("rollback-journal header was misread as WAL")
+	}
+	if isSQLiteWAL(junk) {
+		t.Fatal("a non-SQLite file was misread as WAL")
+	}
+	if isSQLiteWAL(filepath.Join(dir, "missing.db")) {
+		t.Fatal("a missing file was misread as WAL")
+	}
+}
+
+// TestUnknownSourceResetsStatusToIdle covers the early return after Status.Begin: a typo in
+// --source must not leave status.json stuck at state "running" (P2-3).
+func TestUnknownSourceResetsStatusToIdle(t *testing.T) {
+	r := newTestRunner(t, "exit 1\n")
+	setupLocalBackup(t, r)
+	r.Cfg.Discovery.Docker = false
+	if _, err := r.Run(context.Background(), Options{SourceIDs: []string{"no-such-source"}}); err == nil || !strings.Contains(err.Error(), "unknown source id") {
+		t.Fatalf("expected an unknown source error, got %v", err)
+	}
+	st := status.Load(filepath.Join(r.Home, "status.json"), "test", 10)
+	if st.S.General.State != "idle" {
+		t.Fatalf("status state = %q, want idle", st.S.General.State)
+	}
+	if got := st.S.General.ErrorCodes[status.ErrBackupFailed]; got != 1 {
+		t.Fatalf("BACKUP_FAILED recorded %d times: %+v", got, st.S.General.ErrorCodes)
+	}
+	if st.S.General.LastResult == nil || *st.S.General.LastResult == "running" {
+		t.Fatalf("last_result = %v, want a finished result", st.S.General.LastResult)
+	}
+}
+
+// TestReportLastSetBytesUsesCurrentRun covers the one-run lag: storage.last_set_bytes must be the
+// size of the set that has just finished, not the previous run (P2).
+func TestReportLastSetBytesUsesCurrentRun(t *testing.T) {
+	r := newRunnerIn(t, t.TempDir())
+	r.Inv = &discover.Inventory{}
+	r.Log = sysutil.NewLogger("", 0, io.Discard)
+	r.reportStatus(context.Background(), time.Now().UTC(), true, false, &model.Manifest{}, 4242, 1, 1, 0, map[string]int{})
+	if n := len(r.Status.S.Runs); n != 1 {
+		t.Fatalf("runs = %d, want 1", n)
+	}
+	if r.Status.S.Runs[0].TotalBytes != 4242 {
+		t.Fatalf("run total = %d, want 4242", r.Status.S.Runs[0].TotalBytes)
+	}
+	got := r.Status.S.Storage.LastSetBytes
+	if got == nil {
+		t.Fatal("storage.last_set_bytes is null after a finished set")
+	}
+	if *got != 4242 {
+		t.Fatalf("storage.last_set_bytes = %d, want 4242", *got)
 	}
 }

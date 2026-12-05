@@ -109,7 +109,7 @@ func escapeTarPattern(s string) string {
 
 // TarArgs builds the argument list (exposed for dry-run output and tests).
 func TarArgs(o TarOpts) []string {
-	a := []string{"--create", "--file=-", "--format=posix", "--numeric-owner", "--acls", "--xattrs",
+	a := []string{"--create", "--file=-", "--format=posix", "--numeric-owner", "--acls", "--xattrs", "--xattrs-exclude=security.*",
 		"--warning=no-file-ignored", "--warning=no-xdev"}
 	if !o.CrossMnt {
 		a = append(a, "--one-file-system")

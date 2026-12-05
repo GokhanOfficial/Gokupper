@@ -213,7 +213,9 @@ Disaster recovery from the newest valid complete set by default.
   Gokupper asks interactively (unless the shell is not a TTY).
 - `--yes` skips the confirmation prompt; `--install-deps` installs missing tools
   (including Docker Compose v2) via the host package manager (`apt-get`, `dnf`,
-  `yum`, `zypper`, or `pacman`); `--files-only` skips every Docker phase.
+  `yum`, `zypper`, or `pacman`). The package index is refreshed first
+  (`apt-get update`, `pacman -Sy`) so a fresh host can install instead of
+  failing on an empty local index; `--files-only` skips every Docker phase.
 - `--overwrite` replaces existing files. Without it existing files are kept,
   which is the safe default on a live system.
 - `--root DIR` extracts file archives and rebases Docker Compose paths under
@@ -293,6 +295,10 @@ Self-update from GitHub Releases (pure Go stdlib, zero third-party modules).
 - Set `GITHUB_TOKEN` if updating from a private repository or to avoid
   unauthenticated GitHub API rate limits (the token is strictly scoped to the
   API host and never forwarded to CDN redirects).
+- `GOKUPPER_UPDATE_API_BASE` exists only for the end-to-end test suite: it is
+  accepted for loopback hosts (`127.0.0.1`, `::1`, `localhost`) and rejected
+  with an explicit error for anything else, so a stray environment variable can
+  never redirect an update — or the token — to an external host.
 
 ### `version`, `help`
 
@@ -377,7 +383,7 @@ listed names are considered; `exclude` wins otherwise. Including a volume in
 | --- | ------- | ------- |
 | `roots` | `[]` | Directories scanned for `*.db` / `*.sqlite*` |
 | `skip_dirs` | see example | Directory names never descended into |
-| `locked_fallback` | `"fail"` | `""`/`"fail"` fails a locked database after `timeouts.sqlite_busy_seconds` (capped to 10s when an exclusive lock blocks even readers); `"copy"` falls back to a byte copy only when `-wal` and `-journal` are absent or empty, recording a warning |
+| `locked_fallback` | `"fail"` | `""`/`"fail"` fails a locked database after `timeouts.sqlite_busy_seconds` (capped to 10s only on a WAL database, where a blocked reader proves a permanent exclusive lock); `"copy"` falls back to a byte copy only when `-wal` and `-journal` are absent or empty, recording a warning |
 
 Use `"copy"` only for databases you cannot make quiescent; a `.backup` taken by
 `sqlite3` is always the preferred path.
@@ -388,7 +394,8 @@ Per-container overrides, discovered values otherwise:
 
 ```json
 { "container": "app-db", "user": "app", "password_file": "/etc/gokupper/app-db.pass",
-  "database": "app", "auth_database": "admin", "skip": false, "force": false }
+  "database": "app", "auth_database": "admin", "port": 5433,
+  "socket": "/run/postgresql/.s.PGSQL.5433", "skip": false, "force": false }
 ```
 
 | Key | Meaning |
@@ -396,6 +403,8 @@ Per-container overrides, discovered values otherwise:
 | `container` | Container name this override applies to |
 | `user`, `password`, `password_file` | Credentials; prefer `password_file` so secrets stay out of `config.json` |
 | `database`, `auth_database` | Database and auth database when they cannot be discovered |
+| `port` | TCP port override for PostgreSQL, MySQL/MariaDB, MongoDB and Redis when discovery cannot read it off the container command line |
+| `socket` | Unix socket override for PostgreSQL (`PGHOST`), MySQL/MariaDB (`-S`) and Redis; takes precedence over `port` (`""` means TCP on `port`) |
 | `skip` | Never back this instance up (e.g. a cache-only Redis) |
 | `force` | Back up a source that is skipped by default, e.g. a Redis with no persistence configured |
 

@@ -135,32 +135,53 @@ func (e *Engine) loadProgress() error {
 	if err != nil || st == nil {
 		return err
 	}
-	if st.SetID != e.man.SetID || st.Target != e.restoreTarget() {
-		return errors.New("restore progress belongs to a different or unknown target; use the original restore options or restart without --resume")
+	if st.SetID != e.man.SetID || !e.journalTargetMatches(st) {
+		return errors.New(errProgressTarget)
 	}
-	if len(st.Extracting) != 0 {
+	// An interrupted extraction is only recoverable when the operator explicitly
+	// allowed replacing existing files; without --overwrite the journal still
+	// demands a fresh retry at a clean destination.
+	if len(st.Extracting) > 0 && !e.opts.Overwrite {
 		return interruptedExtraction(st.Extracting)
 	}
+	if err := e.adoptInterruptedExtractions(st); err != nil {
+		return err
+	}
+	pending := map[string]bool{}
+	for _, id := range st.Extracting {
+		pending[id] = true
+	}
 	for _, id := range st.Done {
-		e.done[id] = true
+		// An interrupted source is re-extracted from scratch, so it is never
+		// carried over as already restored.
+		if !pending[id] {
+			e.done[id] = true
+		}
 	}
 	e.pf("resuming: %d sources already restored\n", len(e.done))
 	return nil
 }
 
-func interruptedExtraction(ids []string) error {
-	return fmt.Errorf("restore interrupted during extraction of %s; inspect the affected files, then repeat the original restore options with --overwrite and without --resume, or use a separate GOKUPPER_HOME and a clean destination", strings.Join(ids, ", "))
+const errProgressTarget = "restore progress belongs to a different or unknown target; use the original restore options or restart without --resume"
+
+// journalTargetMatches accepts either fingerprint the journal may hold: an
+// interrupted extraction can have been started without --overwrite, and adding
+// the flag later must not throw the recorded progress away.
+func (e *Engine) journalTargetMatches(st *restoreState) bool {
+	if st.Target == e.restoreTarget() {
+		return true
+	}
+	return len(st.Extracting) > 0 && st.Target == e.targetForOverwrite(false)
 }
 
-// A fresh retry can resolve a pending extraction only by explicitly replacing
-// files at the original target. A separate working directory preserves its journal.
-func (e *Engine) checkFreshProgress() error {
-	st, err := e.readProgress()
-	if err != nil || st == nil || len(st.Extracting) == 0 {
-		return err
+// adoptInterruptedExtractions takes over the pending extractions of a journal
+// when --overwrite allows repairing them. Every adopted source stays marked
+// until it is extracted again, so an interrupted run is never reported clean.
+func (e *Engine) adoptInterruptedExtractions(st *restoreState) error {
+	if len(st.Extracting) == 0 {
+		return nil
 	}
-	if !e.opts.Overwrite || st.SetID != e.man.SetID ||
-		(st.Target != e.restoreTarget() && st.Target != e.targetForOverwrite(false)) {
+	if !e.opts.Overwrite || st.SetID != e.man.SetID || !e.journalTargetMatches(st) {
 		return interruptedExtraction(st.Extracting)
 	}
 	if e.Cfg.Restore.ApplySystemConfig {
@@ -174,8 +195,23 @@ func (e *Engine) checkFreshProgress() error {
 	}
 	for _, id := range st.Extracting {
 		e.extracting[id] = true
+		e.pf("resuming interrupted extraction of %s with --overwrite\n", id)
 	}
 	return nil
+}
+
+func interruptedExtraction(ids []string) error {
+	return fmt.Errorf("restore interrupted during extraction of %s; inspect the affected files, then repeat the original restore options with --overwrite and without --resume, or use a separate GOKUPPER_HOME and a clean destination", strings.Join(ids, ", "))
+}
+
+// A fresh retry can resolve a pending extraction only by explicitly replacing
+// files at the original target. A separate working directory preserves its journal.
+func (e *Engine) checkFreshProgress() error {
+	st, err := e.readProgress()
+	if err != nil || st == nil {
+		return err
+	}
+	return e.adoptInterruptedExtractions(st)
 }
 
 func (e *Engine) saveProgress() error {
@@ -237,7 +273,7 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 		e.pf("WARNING: %s\n", warn)
 	}
 	e.base = manifestBase(e.man)
-	e.pf("restore set %s (created %s, %d archives)\n", e.man.SetID, e.man.CreatedAt.Format(time.RFC3339), len(e.man.Results))
+	e.pf("restore set %s (created %s, %d archives)\n", e.man.SetID, e.man.CreatedAt.Format(time.RFC3339), e.archiveCount())
 	// 5. sizes pre-check (cheap); checksums are verified while downloading each archive
 	srcs := e.selected()
 	if len(srcs) == 0 {
@@ -379,6 +415,21 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 	return nil
 }
 
+// archiveCount is the number of archives this set actually stores: sources
+// without an archive are listed in the manifest but were never backed up.
+func (e *Engine) archiveCount() int {
+	if e.cs != nil && len(e.cs.Files) > 0 {
+		return len(e.cs.Files)
+	}
+	n := 0
+	for _, r := range e.man.Results {
+		if r.Archive != nil {
+			n++
+		}
+	}
+	return n
+}
+
 func (e *Engine) selected() []model.SourceResult {
 	var out []model.SourceResult
 	for _, id := range e.man.RestoreOrder {
@@ -398,19 +449,61 @@ func (e *Engine) selected() []model.SourceResult {
 	return out
 }
 
+// remoteSizes returns the sizes of every object below the set directory, keyed
+// by path relative to e.base (the form manifest archive paths use), from a single
+// recursive `rclone lsjson -R` call. A single-archive preflight keeps using Stat,
+// and a failed listing simply yields an empty map, so the caller falls back to
+// Stat per archive instead of failing the restore.
+func (e *Engine) remoteSizes(ctx context.Context, srcs int) map[string]int64 {
+	if srcs <= 1 {
+		return nil
+	}
+	ents, err := e.RC.List(ctx, e.base, true)
+	if err != nil {
+		return nil
+	}
+	sizes := make(map[string]int64, len(ents))
+	for _, ent := range ents {
+		if ent.IsDir {
+			continue
+		}
+		sizes[trimSetPrefix(ent.Path)] = ent.Size
+	}
+	return sizes
+}
+
+// trimSetPrefix normalizes a listing path into the manifest's relative form.
+func trimSetPrefix(p string) string {
+	for _, pre := range []string{"./", "/"} {
+		p = strings.TrimPrefix(p, pre)
+	}
+	return p
+}
+
 func (e *Engine) preflight(ctx context.Context, srcs []model.SourceResult) error {
 	if e.man.OS != "linux" {
 		return fmt.Errorf("backup was created on %s; only linux is supported", e.man.OS)
 	}
 	var max int64
+	// A multi-archive preflight asks the remote for one recursive listing instead
+	// of one Stat - and therefore one rclone process - per archive. On a slow
+	// backend (crypt over a cloud drive) the per-archive form turns a dry run
+	// into a multi-minute wait.
+	sizes := e.remoteSizes(ctx, len(srcs))
 	for _, r := range srcs {
 		if r.Archive.Size > max {
 			max = r.Archive.Size
 		}
-		if ent, err := e.RC.Stat(ctx, e.base+"/"+r.Archive.Path); err != nil {
-			return fmt.Errorf("archive %s missing in remote: %w", r.Archive.Path, err)
-		} else if ent.Size != r.Archive.Size {
-			return fmt.Errorf("archive %s has wrong size (%d != %d)", r.Archive.Path, ent.Size, r.Archive.Size)
+		size, ok := sizes[r.Archive.Path]
+		if !ok {
+			ent, err := e.RC.Stat(ctx, e.base+"/"+r.Archive.Path)
+			if err != nil {
+				return fmt.Errorf("archive %s missing in remote: %w", r.Archive.Path, err)
+			}
+			size = ent.Size
+		}
+		if size != r.Archive.Size {
+			return fmt.Errorf("archive %s has wrong size (%d != %d)", r.Archive.Path, size, r.Archive.Size)
 		}
 		if cs, ok := e.cs.Files[r.Archive.Path]; !ok || cs.SHA256 != r.Archive.SHA256 {
 			return fmt.Errorf("checksums.json disagrees with manifest for %s", r.Archive.Path)
@@ -463,6 +556,13 @@ func (e *Engine) preflight(ctx context.Context, srcs []model.SourceResult) error
 	}
 	if !havePM {
 		return fmt.Errorf("missing tools: %s; no supported package manager (apt-get, dnf, yum, zypper, pacman) found, install them manually", strings.Join(missing, ", "))
+	}
+	// Package lists are refreshed before probing: on a fresh host both the probe
+	// (apt-cache show) and the install would fail against an empty database.
+	if line, err := pm.refresh(ctx); err != nil {
+		return fmt.Errorf("install missing tools: %w", err)
+	} else if line != "" {
+		e.pf("refreshing package lists: %s\n", line)
 	}
 	pkgs, err := pm.resolvePackages(ctx, missing)
 	if err != nil {
@@ -614,6 +714,19 @@ func (e *Engine) fetch(ctx context.Context, rec *model.ArchiveRecord) (*sysutil.
 
 func rel(abs string) string { return stream.CleanRel(abs) }
 
+// relInside reports an error when dest is not root itself or a descendant of it,
+// so a validated relative name can never resolve outside the intended directory.
+func relInside(root, dest string) error {
+	r, err := filepath.Rel(root, dest)
+	if err != nil {
+		return fmt.Errorf("cannot relate %q to %q: %w", dest, root, err)
+	}
+	if r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("path %q escapes %q", dest, root)
+	}
+	return nil
+}
+
 // recordExtraction persists a flag before starting a non-atomic extraction and
 // reports whether the source was already marked before the call.
 func (e *Engine) recordExtraction(id string, extracting bool) (alreadyMarked bool, err error) {
@@ -634,13 +747,15 @@ func (e *Engine) recordExtraction(id string, extracting bool) (alreadyMarked boo
 	return alreadyMarked, nil
 }
 
-func (e *Engine) tarExtract(id, archive, dir string, extra ...string) error {
-	args := []string{"-x", "-z", "-f", archive, "-C", dir, "--numeric-owner", "--acls", "--xattrs", "--xattrs-include=*", "-p"}
+func (e *Engine) tarExtract(ctx context.Context, id, archive, dir string, extra ...string) error {
+	args := []string{"-x", "-z", "-f", archive, "-C", dir, "--numeric-owner", "--acls", "--xattrs", "--xattrs-include=*", "--xattrs-exclude=security.*", "-p"}
 	if os.Geteuid() == 0 {
 		args = append(args, "--same-owner")
 	}
 	args = append(args, extra...)
-	cmd := exec.Command("tar", args...)
+	// The context is bound to the process so SIGINT/SIGTERM stops tar promptly
+	// instead of leaving a full-archive extraction running to completion.
+	cmd := exec.CommandContext(ctx, "tar", args...)
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 	const stderrLimit = 4096
 	eb := sysutil.NewLimitedBuffer(stderrLimit)
@@ -718,10 +833,10 @@ func (e *Engine) extractVerified(ctx context.Context, r model.SourceResult, rule
 		return err
 	}
 	if e.opts.Overwrite {
-		return e.tarExtract(r.Source.ID, f.Name(), dest)
+		return e.tarExtract(ctx, r.Source.ID, f.Name(), dest)
 	}
 	// Safe default: never replace files that already exist on this host.
-	return e.tarExtract(r.Source.ID, f.Name(), dest, "--skip-old-files")
+	return e.tarExtract(ctx, r.Source.ID, f.Name(), dest, "--skip-old-files")
 }
 
 func (e *Engine) restoreSystemConfig(ctx context.Context, r model.SourceResult) error {
@@ -740,7 +855,7 @@ func (e *Engine) restoreSystemConfig(ctx context.Context, r model.SourceResult) 
 		if _, err := ValidateArchive(f.Name(), rules); err != nil {
 			return err
 		}
-		return e.tarExtract(r.Source.ID, f.Name(), e.opts.Root, "--skip-old-files")
+		return e.tarExtract(ctx, r.Source.ID, f.Name(), e.opts.Root, "--skip-old-files")
 	}
 	e.manual = append(e.manual, "system configuration was extracted to "+stage+"; review and copy what you need (or set restore.apply_system_config=true). machine-id, SSH host keys and NIC configs are never restored automatically")
 	return e.extractVerified(ctx, r, rules, stage)
@@ -790,15 +905,35 @@ func (e *Engine) volumeMountpoint(ctx context.Context, name string) (string, err
 }
 
 func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error {
-	dest := r.Source.Path
+	var dest string
 	if r.Source.Meta["volume_relpath"] != "" && r.Source.Volume != "" && !e.opts.FilesOnly {
 		mp, err := e.volumeMountpoint(ctx, r.Source.Volume)
 		if err != nil {
 			return err
 		}
-		dest = filepath.Join(mp, r.Source.Meta["volume_relpath"])
+		// The archive decides where inside the volume the database lands, so the
+		// recorded relative path is validated as carefully as a tar member.
+		rel, err := cleanMember(strings.TrimPrefix(r.Source.Meta["volume_relpath"], "/"))
+		if err != nil {
+			return fmt.Errorf("sqlite source %s: unsafe path in volume %s: %w", r.Source.ID, r.Source.Volume, err)
+		}
+		dest = filepath.Join(mp, rel)
+		if err := relInside(mp, dest); err != nil {
+			return fmt.Errorf("sqlite source %s: %w", r.Source.ID, err)
+		}
 	} else {
-		dest = filepath.Join(e.opts.Root, dest)
+		rel, err := cleanMember(strings.TrimPrefix(r.Source.Path, "/"))
+		if err != nil {
+			return fmt.Errorf("sqlite source %s: unsafe path: %w", r.Source.ID, err)
+		}
+		root := e.opts.Root
+		if root == "" {
+			root = "/"
+		}
+		dest = filepath.Join(root, rel)
+		if err := relInside(root, dest); err != nil {
+			return fmt.Errorf("sqlite source %s: %w", r.Source.ID, err)
+		}
 	}
 	f, err := e.fetch(ctx, r.Archive)
 	if err != nil {
@@ -850,7 +985,9 @@ func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error 
 		_ = json.Unmarshal(b, &meta)
 	}
 	if meta.Mode != 0 {
-		if err := tmp.Chmod(os.FileMode(meta.Mode)); err != nil {
+		// Only permission bits are applied: setuid, setgid and sticky bits from the
+		// archive must never reach a file this host keeps executing.
+		if err := tmp.Chmod(os.FileMode(meta.Mode) & 0o0777); err != nil {
 			return err
 		}
 	}

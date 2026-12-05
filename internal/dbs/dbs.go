@@ -38,6 +38,10 @@ type Creds struct {
 	AuthDB   string
 	DB       string
 	Origin   string // where it came from (env, secret file, override) - never the value
+	// Port is the TCP port the client talks to (0 = engine default / socket only).
+	Port int
+	// Socket is a unix socket path the client connects to instead of TCP ("" = TCP).
+	Socket string
 }
 
 // Instance is a database server found inside a container.

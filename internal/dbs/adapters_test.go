@@ -3,8 +3,10 @@ package dbs
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -18,6 +20,20 @@ import (
 // TEST_* variables drive the stub behaviour.
 const fakeDockerScript = `#!/bin/sh
 set -u
+if [ -n "${TEST_ARGS_FILE:-}" ]; then
+    printf '%s PGPORT=%s PGHOST=%s MYSQL_TCP_PORT=%s\n' "$*" "${PGPORT:-}" "${PGHOST:-}" "${MYSQL_TCP_PORT:-}" >> "$TEST_ARGS_FILE"
+fi
+if [ "${1:-}" = cp ]; then
+    cat > /dev/null
+    exit 0
+fi
+if [ "${1:-}" = run ]; then
+    if [ "${TEST_DOCKER_RUN_FAIL:-}" = 1 ]; then
+        echo 'fake docker: run failed' >&2
+        exit 1
+    fi
+    exit 0
+fi
 if [ "$1" != "exec" ]; then
     echo "fake docker: unsupported command: $*" >&2
     exit 1
@@ -134,6 +150,10 @@ mysql|mariadb)
         case "$acct" in
         *root*) echo "fake mysql: root must never be dumped" >&2; exit 1 ;;
         esac
+        if [ -n "${TEST_MYSQL_RAW_HASH:-}" ]; then
+            printf "CREATE USER '%s'@'%%' IDENTIFIED WITH 'caching_sha2_password' AS 0x2441243030352411 22 33\tFF REQUIRE NONE\n" "$(printf '%s' "$acct" | tr -d "'" | cut -d@ -f1)"
+            exit 0
+        fi
         printf "CREATE USER '%s' IDENTIFIED BY 'appuser-secret'\n" "$(printf '%s' "$acct" | tr -d "'" | cut -d@ -f1)"
         ;;
     "SHOW GRANTS"*) printf 'GRANT ALL PRIVILEGES ON app.* TO appuser\n' ;;
@@ -150,10 +170,14 @@ mysqldump|mariadb-dump)
     done
     printf -- '-- mysqldump %s\n-- table data\n' "$db"
     ;;
-redis-cli)
-    case "${1:-}" in
-    --no-auth-warning) shift ;;
-    esac
+redis-cli|valkey-cli)
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --no-auth-warning) shift ;;
+        -p|-s) shift 2 ;;
+        *) break ;;
+        esac
+    done
     cmd="${1:-}"; shift || true
     case "$cmd" in
     PING) printf 'PONG\n' ;;
@@ -164,11 +188,15 @@ redis-cli)
         esac
         ;;
     CONFIG)
+        if [ "${TEST_REDIS_CONFIG_DISABLED:-}" = 1 ]; then
+            echo "ERR unknown command 'CONFIG', with args beginning with: 'GET'" >&2
+            exit 1
+        fi
         key="${2:-}"
         val=""
         case "$key" in
         save) val="${TEST_REDIS_SAVE:-}" ;;
-        appendonly) val=no ;;
+        appendonly) val="${TEST_REDIS_APPENDONLY:-no}" ;;
         esac
         printf '%s\n%s\n' "$key" "$val"
         ;;
@@ -514,4 +542,428 @@ func TestMariaDBProbe(t *testing.T) {
 	if in.Extra["client"] != "mariadb" || in.Extra["dumper"] != "mariadb-dump" {
 		t.Fatalf("tools = %+v", in.Extra)
 	}
+}
+
+// recordedInvocation returns every fake `docker` command line issued so far.
+func recordedInvocations(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// recordArgs points the fake docker binary at a fresh log file.
+func recordArgs(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "docker-args.log")
+	t.Setenv("TEST_ARGS_FILE", p)
+	return p
+}
+
+func TestMySQLQueryUsesRawAndPreservesBinaryHashes(t *testing.T) {
+	t.Setenv("TEST_TOOLS", "mysql mysqldump")
+	t.Setenv("TEST_MYSQL_PASSWORD", "my-fixture-secret")
+	t.Setenv("TEST_MYSQL_RAW_HASH", "1")
+	argsPath := recordArgs(t)
+	cfg := config.Default()
+	cfg.Databases = []config.DBOverride{{Container: "app-mysql", Port: 3307}}
+	e := fixtureDocker(t, nil, cfg)
+	c := &dockerx.Container{
+		Name: "app-mysql", Image: "mysql:8", Running: true,
+		Env: map[string]string{"MYSQL_ROOT_PASSWORD": "my-fixture-secret"},
+	}
+	in := &Instance{C: c, Kind: MySQL, DataDirs: DataDirsFor(c, MySQL)}
+	a := AdapterFor(MySQL)
+	if err := a.Probe(context.Background(), e, in); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if in.Creds.Port != 3307 {
+		t.Fatalf("port = %d, want the databases[] override 3307", in.Creds.Port)
+	}
+
+	var globals bytes.Buffer
+	if ok, err := a.DumpGlobals(context.Background(), e, in, &globals); err != nil || !ok {
+		t.Fatalf("globals: %v ok=%v", err, ok)
+	}
+	want := "CREATE USER IF NOT EXISTS 'appuser'@'%' IDENTIFIED WITH 'caching_sha2_password' AS 0x2441243030352411 22 33\tFF REQUIRE NONE;"
+	if !strings.Contains(globals.String(), want) {
+		t.Fatalf("binary hash statement was mangled:\n got %q\nwant %q", globals.String(), want)
+	}
+
+	log := recordedInvocations(t, argsPath)
+	if !strings.Contains(log, "-N -B --raw -e SHOW CREATE USER") {
+		t.Fatalf("--raw is missing from the client invocation: %s", log)
+	}
+	if !strings.Contains(log, "-P 3307") {
+		t.Fatalf("override port not passed to the client: %s", log)
+	}
+}
+
+func TestMySQLSniffsPortAndSocket(t *testing.T) {
+	t.Setenv("TEST_TOOLS", "mysql mysqldump")
+	t.Setenv("TEST_MYSQL_PASSWORD", "my-fixture-secret")
+	argsPath := recordArgs(t)
+	e := fixtureDocker(t, nil, nil)
+	c := &dockerx.Container{
+		Name: "app-mysql", Image: "mysql:8", Running: true,
+		Cmd: []string{"mysqld", "--port=3310", "--socket", "/run/mysqld/custom.sock"},
+		Env: map[string]string{"MYSQL_ROOT_PASSWORD": "my-fixture-secret"},
+	}
+	in := &Instance{C: c, Kind: MySQL, DataDirs: DataDirsFor(c, MySQL)}
+	if err := AdapterFor(MySQL).Probe(context.Background(), e, in); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if in.Creds.Port != 3310 {
+		t.Fatalf("port = %d, want 3310 sniffed from the command line", in.Creds.Port)
+	}
+	if in.Creds.Socket != "/run/mysqld/custom.sock" {
+		t.Fatalf("socket = %q", in.Creds.Socket)
+	}
+	log := recordedInvocations(t, argsPath)
+	for _, want := range []string{"-P 3310", "-S /run/mysqld/custom.sock"} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("client invocation misses %q: %s", want, log)
+		}
+	}
+}
+
+func TestPostgresConnectionTargeting(t *testing.T) {
+	t.Setenv("TEST_TOOLS", "psql pg_dump pg_restore pg_dumpall")
+	t.Setenv("TEST_PG_PASSWORD", "pg-fixture-secret")
+	cases := []struct {
+		name       string
+		cmd        []string
+		env        map[string]string
+		ov         *config.DBOverride
+		wantPort   int
+		wantSocket string
+	}{
+		{name: "default", wantPort: 5432},
+		{name: "cmd -c port", cmd: []string{"postgres", "-c", "port=5433"}, wantPort: 5433},
+		{name: "cmd -cport compact", cmd: []string{"postgres", "-cport=5434"}, wantPort: 5434},
+		{name: "cmd --port", cmd: []string{"postgres", "--port", "5435"}, wantPort: 5435},
+		{name: "cmd -p", cmd: []string{"postgres", "-p", "5436"}, wantPort: 5436},
+		{name: "PGPORT env", env: map[string]string{"PGPORT": "5437"}, wantPort: 5437},
+		{name: "override wins", cmd: []string{"postgres", "-p", "5433"}, ov: &config.DBOverride{Port: 5499}, wantPort: 5499},
+		{name: "override socket", ov: &config.DBOverride{Socket: "/var/run/postgresql"}, wantSocket: "/var/run/postgresql"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			argsPath := recordArgs(t)
+			cfg := config.Default()
+			if tc.ov != nil {
+				o := *tc.ov
+				o.Container = "app-db"
+				cfg.Databases = []config.DBOverride{o}
+			}
+			e := fixtureDocker(t, nil, cfg)
+			c := pgFixtureContainer()
+			c.Cmd = tc.cmd
+			for k, v := range tc.env {
+				c.Env[k] = v
+			}
+			in := &Instance{C: c, Kind: Postgres, DataDirs: DataDirsFor(c, Postgres)}
+			if err := AdapterFor(Postgres).Probe(context.Background(), e, in); err != nil {
+				t.Fatalf("probe: %v", err)
+			}
+			if in.Creds.Port != tc.wantPort {
+				t.Fatalf("port = %d, want %d", in.Creds.Port, tc.wantPort)
+			}
+			if in.Creds.Socket != tc.wantSocket {
+				t.Fatalf("socket = %q, want %q", in.Creds.Socket, tc.wantSocket)
+			}
+			log := recordedInvocations(t, argsPath)
+			if tc.wantPort > 0 && !strings.Contains(log, "PGPORT="+strconv.Itoa(tc.wantPort)) {
+				t.Fatalf("PGPORT=%d not passed to psql: %s", tc.wantPort, log)
+			}
+			if tc.wantSocket != "" && !strings.Contains(log, "PGHOST="+tc.wantSocket) {
+				t.Fatalf("PGHOST not passed to psql: %s", log)
+			}
+		})
+	}
+}
+
+func TestFilterPGGlobalsKeepsOtherRoles(t *testing.T) {
+	const in = `-- globals
+ALTER ROLE postgres WITH PASSWORD 'SCRAM-SHA-256$4096:abc';
+ALTER ROLE "postgres" WITH SUPERUSER PASSWORD 'SCRAM-SHA-256$4096:def';
+ALTER USER postgres PASSWORD 'md5ffff';
+ALTER ROLE app WITH PASSWORD 'app-secret';
+CREATE ROLE app WITH LOGIN PASSWORD 'app-secret';
+ALTER ROLE postgres SET search_path TO public;
+ALTER ROLE "POSTGRES" PASSWORD 'x';
+GRANT app TO deployer;
+`
+	const want = `-- globals
+-- gokupper: skipped superuser password alter for postgres
+-- gokupper: skipped superuser password alter for postgres
+-- gokupper: skipped superuser password alter for postgres
+ALTER ROLE app WITH PASSWORD 'app-secret';
+CREATE ROLE app WITH LOGIN PASSWORD 'app-secret';
+ALTER ROLE postgres SET search_path TO public;
+-- gokupper: skipped superuser password alter for POSTGRES
+GRANT app TO deployer;
+`
+	got, err := io.ReadAll(filterPGGlobals(strings.NewReader(in), "postgres"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Fatalf("filtered stream =\n%s\nwant\n%s", got, want)
+	}
+
+	// No superuser (unknown connection user): the stream must pass through untouched.
+	raw, err := io.ReadAll(filterPGGlobals(strings.NewReader(in), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != in {
+		t.Fatalf("stream changed without a superuser:\n%s", raw)
+	}
+
+	// A stream without a trailing newline keeps its last line intact.
+	got, err = io.ReadAll(filterPGGlobals(strings.NewReader("ALTER ROLE postgres PASSWORD 'x'"), "postgres"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "-- gokupper: skipped superuser password alter for postgres" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestFilterPGGlobalsIsStreamed(t *testing.T) {
+	// A tiny read buffer exercises the incremental reader (no full-file buffering).
+	r := filterPGGlobals(strings.NewReader("SELECT 1;\nALTER ROLE postgres PASSWORD 'x';\nSELECT 2;\n"), "postgres")
+	buf := make([]byte, 5)
+	var out strings.Builder
+	for {
+		n, err := r.Read(buf)
+		out.Write(buf[:n])
+		if err != nil {
+			break
+		}
+	}
+	want := "SELECT 1;\n-- gokupper: skipped superuser password alter for postgres\nSELECT 2;\n"
+	if out.String() != want {
+		t.Fatalf("streamed = %q, want %q", out.String(), want)
+	}
+}
+
+func TestMongoURIEscapesSpaceAsPercent20(t *testing.T) {
+	in := &Instance{Creds: Creds{User: "root", Password: "pa ss$wd+1/2@3", AuthDB: "admin"}}
+	got := mongoURI(in, "27017")
+	want := "mongodb://root:pa%20ss%24wd%2B1%2F2%403@localhost:27017/?authSource=admin&directConnection=true"
+	if got != want {
+		t.Fatalf("mongoURI = %q\nwant %q", got, want)
+	}
+	if strings.Contains(got, "+") {
+		t.Fatalf("a space must never be encoded as '+' in userinfo: %q", got)
+	}
+	for _, enc := range []struct{ in, want string }{
+		{"a b", "a%20b"},
+		{"$", "%24"},
+		{":", "%3A"},
+		{"@", "%40"},
+		{"/", "%2F"},
+		{"%", "%25"},
+		{"+", "%2B"},
+	} {
+		if got := encodeURIUserinfo(enc.in); got != enc.want {
+			t.Fatalf("encodeURIUserinfo(%q) = %q, want %q", enc.in, got, enc.want)
+		}
+	}
+}
+
+func TestMongoPortResolution(t *testing.T) {
+	c := &dockerx.Container{Name: "app-mongo", Image: "mongo:7", Cmd: []string{"mongod", "--port", "27019"}}
+	if got := mongoPort(&Instance{C: c}); got != "27019" {
+		t.Fatalf("sniffed port = %q", got)
+	}
+	if got := mongoPort(&Instance{C: c, Creds: Creds{Port: 27018}}); got != "27018" {
+		t.Fatalf("override port = %q, want 27018", got)
+	}
+	if got := mongoPort(&Instance{C: &dockerx.Container{Name: "m"}}); got != "27017" {
+		t.Fatalf("default port = %q", got)
+	}
+}
+
+func TestRedisPortServerAndSocket(t *testing.T) {
+	// Persistent (RDB saves configured) so the probe is not rejected as cache-only.
+	t.Setenv("TEST_REDIS_SAVE", "3600 1")
+	t.Run("sniffs --port and passes -p", func(t *testing.T) {
+		t.Setenv("TEST_TOOLS", "redis-cli")
+		argsPath := recordArgs(t)
+		e := fixtureDocker(t, nil, nil)
+		c := &dockerx.Container{Name: "app-cache", Image: "redis:7", Running: true, Cmd: []string{"redis-server", "--port", "6380"}}
+		in := &Instance{C: c, Kind: Redis, DataDirs: DataDirsFor(c, Redis)}
+		if err := AdapterFor(Redis).Probe(context.Background(), e, in); err != nil {
+			t.Fatalf("probe: %v", err)
+		}
+		if in.Creds.Port != 6380 {
+			t.Fatalf("port = %d", in.Creds.Port)
+		}
+		if log := recordedInvocations(t, argsPath); !strings.Contains(log, "-p 6380") {
+			t.Fatalf("-p 6380 missing: %s", log)
+		}
+	})
+
+	t.Run("override port wins", func(t *testing.T) {
+		t.Setenv("TEST_TOOLS", "redis-cli")
+		argsPath := recordArgs(t)
+		cfg := config.Default()
+		cfg.Databases = []config.DBOverride{{Container: "app-cache", Port: 6390}}
+		e := fixtureDocker(t, nil, cfg)
+		c := &dockerx.Container{Name: "app-cache", Image: "redis:7", Running: true, Cmd: []string{"redis-server", "--port", "6380"}}
+		in := &Instance{C: c, Kind: Redis, DataDirs: DataDirsFor(c, Redis)}
+		if err := AdapterFor(Redis).Probe(context.Background(), e, in); err != nil {
+			t.Fatalf("probe: %v", err)
+		}
+		if in.Creds.Port != 6390 {
+			t.Fatalf("port = %d, want the override 6390", in.Creds.Port)
+		}
+		if log := recordedInvocations(t, argsPath); !strings.Contains(log, "-p 6390") {
+			t.Fatalf("-p 6390 missing: %s", log)
+		}
+	})
+
+	t.Run("unix socket override", func(t *testing.T) {
+		t.Setenv("TEST_TOOLS", "redis-cli")
+		argsPath := recordArgs(t)
+		cfg := config.Default()
+		cfg.Databases = []config.DBOverride{{Container: "app-cache", Socket: "/run/redis/redis.sock"}}
+		e := fixtureDocker(t, nil, cfg)
+		c := &dockerx.Container{Name: "app-cache", Image: "redis:7", Running: true}
+		in := &Instance{C: c, Kind: Redis, DataDirs: DataDirsFor(c, Redis)}
+		if err := AdapterFor(Redis).Probe(context.Background(), e, in); err != nil {
+			t.Fatalf("probe: %v", err)
+		}
+		log := recordedInvocations(t, argsPath)
+		if !strings.Contains(log, "-s /run/redis/redis.sock") {
+			t.Fatalf("-s socket missing: %s", log)
+		}
+		if strings.Contains(log, "-p ") {
+			t.Fatalf("socket-only connection must not pass -p: %s", log)
+		}
+	})
+
+	t.Run("valkey-cli fallback", func(t *testing.T) {
+		t.Setenv("TEST_TOOLS", "valkey-cli")
+		argsPath := recordArgs(t)
+		e := fixtureDocker(t, nil, nil)
+		c := &dockerx.Container{Name: "app-cache", Image: "valkey/valkey:8", Running: true}
+		in := &Instance{C: c, Kind: Valkey, DataDirs: DataDirsFor(c, Valkey)}
+		if err := AdapterFor(Valkey).Probe(context.Background(), e, in); err != nil {
+			t.Fatalf("probe: %v", err)
+		}
+		if in.Extra["cli"] != "valkey-cli" {
+			t.Fatalf("cli = %q", in.Extra["cli"])
+		}
+		if log := recordedInvocations(t, argsPath); !strings.Contains(log, "valkey-cli --no-auth-warning") {
+			t.Fatalf("valkey-cli was not used: %s", log)
+		}
+	})
+}
+
+// A renamed CONFIG command says nothing about persistence: the instance must stay
+// backup-able instead of being misclassified as a cache.
+func TestRedisRenamedConfigIsPersistent(t *testing.T) {
+	t.Setenv("TEST_TOOLS", "redis-cli")
+	t.Setenv("TEST_REDIS_CONFIG_DISABLED", "1")
+	e := fixtureDocker(t, nil, nil)
+	c := redisFixtureContainer()
+	in := &Instance{C: c, Kind: Redis, DataDirs: DataDirsFor(c, Redis)}
+	if err := AdapterFor(Redis).Probe(context.Background(), e, in); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if in.State != "ok" {
+		t.Fatalf("state = %q, want ok (CONFIG unavailable must not mean cache-only)", in.State)
+	}
+	var noted bool
+	for _, n := range in.Notes {
+		if strings.Contains(n, "CONFIG command unavailable; assuming persistent") {
+			noted = true
+		}
+	}
+	if !noted {
+		t.Fatalf("persistence assumption not noted: %v", in.Notes)
+	}
+	if len(in.DBs) != 1 || in.DBs[0].Name != "dataset" {
+		t.Fatalf("databases = %+v", in.DBs)
+	}
+}
+
+func TestRedisAppendOnlyIsPersistent(t *testing.T) {
+	t.Setenv("TEST_TOOLS", "redis-cli")
+	t.Setenv("TEST_REDIS_APPENDONLY", "yes")
+	e := fixtureDocker(t, nil, nil)
+	c := redisFixtureContainer()
+	in := &Instance{C: c, Kind: Redis, DataDirs: DataDirsFor(c, Redis)}
+	if err := AdapterFor(Redis).Probe(context.Background(), e, in); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if in.State != "ok" {
+		t.Fatalf("state = %q, want ok", in.State)
+	}
+}
+
+func TestRedisRestoreRemovesStaleAOF(t *testing.T) {
+	t.Setenv("TEST_TOOLS", "redis-cli")
+	t.Run("cleanup before the RDB copy", func(t *testing.T) {
+		argsPath := recordArgs(t)
+		e := fixtureDocker(t, nil, nil)
+		c := &dockerx.Container{Name: "app-cache", Image: "redis:7", Running: false}
+		in := &Instance{C: c, Kind: Redis, DataDirs: DataDirsFor(c, Redis)}
+		if err := AdapterFor(Redis).RestoreDB(context.Background(), e, in, DBInfo{Name: "dataset"}, strings.NewReader("REDIS0009data")); err != nil {
+			t.Fatalf("restore: %v", err)
+		}
+		log := recordedInvocations(t, argsPath)
+		if !strings.Contains(log, "run --rm --network none") || !strings.Contains(log, "--volumes-from app-cache") {
+			t.Fatalf("AOF cleanup container not started: %s", log)
+		}
+		if !strings.Contains(log, "rm -rf /data/appendonlydir /data/appendonly.aof*") {
+			t.Fatalf("stale AOF paths not removed: %s", log)
+		}
+		if !strings.Contains(log, "cp - app-cache:/data") {
+			t.Fatalf("dump.rdb was not copied into /data: %s", log)
+		}
+		var noted bool
+		for _, n := range in.Notes {
+			if strings.Contains(n, "removed stale AOF files") {
+				noted = true
+			}
+		}
+		if !noted {
+			t.Fatalf("cleanup not recorded in notes: %v", in.Notes)
+		}
+	})
+
+	t.Run("cleanup failure does not fail the restore", func(t *testing.T) {
+		t.Setenv("TEST_DOCKER_RUN_FAIL", "1")
+		e := fixtureDocker(t, nil, nil)
+		c := &dockerx.Container{Name: "app-cache", Image: "redis:7", Running: false}
+		in := &Instance{C: c, Kind: Redis, DataDirs: DataDirsFor(c, Redis)}
+		if err := AdapterFor(Redis).RestoreDB(context.Background(), e, in, DBInfo{Name: "dataset"}, strings.NewReader("REDIS0009data")); err != nil {
+			t.Fatalf("restore must still succeed: %v", err)
+		}
+		var noted bool
+		for _, n := range in.Notes {
+			if strings.Contains(n, "could not remove stale AOF files") {
+				noted = true
+			}
+		}
+		if !noted {
+			t.Fatalf("failed cleanup not noted: %v", in.Notes)
+		}
+	})
+
+	t.Run("running container is refused", func(t *testing.T) {
+		e := fixtureDocker(t, nil, nil)
+		c := redisFixtureContainer()
+		in := &Instance{C: c, Kind: Redis, DataDirs: DataDirsFor(c, Redis)}
+		if err := AdapterFor(Redis).RestoreDB(context.Background(), e, in, DBInfo{Name: "dataset"}, strings.NewReader("x")); err == nil {
+			t.Fatal("restoring into a running redis must be refused")
+		}
+	})
 }

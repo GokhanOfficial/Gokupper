@@ -3,6 +3,7 @@ package restore
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -23,6 +24,7 @@ const (
 type pkgManager struct {
 	Name      string              // executable that installs
 	Args      []string            // arguments placed before the package list
+	Refresh   []string            // arguments that refresh the package lists first, if needed
 	ProbeBin  string              // executable that reports package availability
 	ProbeArgs []string            // arguments placed before a package name
 	Package   map[string][]string // tool -> candidate package names, preferred first
@@ -32,8 +34,11 @@ type pkgManager struct {
 func pkgManagers() []pkgManager {
 	return []pkgManager{
 		{
-			Name:      "apt-get",
-			Args:      []string{"install", "-y"},
+			Name: "apt-get",
+			Args: []string{"install", "-y"},
+			// A fresh DR host ships without /var/lib/apt/lists, so apt-cache show
+			// and apt-get install both fail until the lists are fetched once.
+			Refresh:   []string{"update"},
 			ProbeBin:  "apt-cache",
 			ProbeArgs: []string{"show"},
 			Package: map[string][]string{
@@ -81,8 +86,10 @@ func pkgManagers() []pkgManager {
 			},
 		},
 		{
-			Name:      "pacman",
-			Args:      []string{"-S", "--noconfirm"},
+			Name: "pacman",
+			// -Sy refreshes the package databases in the same step: an image that
+			// was never synced cannot resolve a package name at all.
+			Args:      []string{"-Sy", "--noconfirm"},
 			ProbeBin:  "pacman",
 			ProbeArgs: []string{"-Si"},
 			Package: map[string][]string{
@@ -167,6 +174,30 @@ func (pm pkgManager) resolvePackages(ctx context.Context, tools []string) ([]str
 // installArgs builds the full command line for installing pkgs.
 func (pm pkgManager) installArgs(pkgs []string) []string {
 	return append(append([]string{}, pm.Args...), pkgs...)
+}
+
+// refreshArgs is the command line that refreshes the package lists, empty when
+// the manager needs no separate step before a probe or an install.
+func (pm pkgManager) refreshArgs() []string {
+	if pm.Name == "" || len(pm.Refresh) == 0 {
+		return nil
+	}
+	return append([]string{pm.Name}, pm.Refresh...)
+}
+
+// refresh fetches the package lists once so probes and installs can resolve
+// names. It returns the command line it ran (empty when nothing was needed).
+func (pm pkgManager) refresh(ctx context.Context) (string, error) {
+	argv := pm.refreshArgs()
+	if len(argv) == 0 {
+		return "", nil
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return strings.Join(argv, " "), fmt.Errorf("%s: %w", strings.Join(argv, " "), err)
+	}
+	return strings.Join(argv, " "), nil
 }
 
 // hostMissing reports the tools of need that are absent, plus the Compose v2

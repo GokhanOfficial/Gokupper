@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
+	"gokupper/internal/config"
 	"gokupper/internal/sysutil"
 )
 
@@ -33,9 +35,49 @@ func redisEnv(in *Instance) map[string]string {
 
 func (redisAdapter) cli(in *Instance) string { return in.Extra["cli"] }
 
+// cliArgs returns the connection flags for redis-cli/valkey-cli.
+func cliArgs(in *Instance) []string {
+	var args []string
+	if p := validPort(in.Creds.Port); p > 0 {
+		args = append(args, "-p", strconv.Itoa(p))
+	}
+	if in.Creds.Socket != "" {
+		args = append(args, "-s", in.Creds.Socket)
+	}
+	return args
+}
+
 func (r redisAdapter) run(ctx context.Context, e *Env, in *Instance, args ...string) (string, error) {
-	b, err := e.D.ExecOut(ctx, in.C.Name, redisEnv(in), append([]string{r.cli(in), "--no-auth-warning"}, args...)...)
+	argv := append([]string{r.cli(in), "--no-auth-warning"}, cliArgs(in)...)
+	argv = append(argv, args...)
+	b, err := e.D.ExecOut(ctx, in.C.Name, redisEnv(in), argv...)
 	return strings.TrimSpace(string(b)), err
+}
+
+// resolveRedisConn decides how the client reaches the server. Precedence:
+// databases[] override, container environment (REDIS_PORT), the server command
+// line, then the default port 6379.
+func resolveRedisConn(in *Instance, ov *config.DBOverride) (port int, socket string) {
+	if ov != nil {
+		socket = strings.TrimSpace(ov.Socket)
+	}
+	toks := containerArgs(in.C)
+	if socket == "" {
+		socket = sniffFlagValue(toks, "--unixsocket")
+	}
+	if ov != nil && ov.Port > 0 {
+		port = validPort(ov.Port)
+	}
+	if port == 0 {
+		port = atoiPort(in.C.Env["REDIS_PORT"])
+	}
+	if port == 0 {
+		port = validPort(sniffFlagInt(toks, "--port"))
+	}
+	if port == 0 && socket == "" {
+		port = 6379
+	}
+	return port, socket
 }
 
 func (r redisAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
@@ -57,6 +99,7 @@ func (r redisAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 	if ov != nil && ov.Skip {
 		return fail(in, "skipped", "excluded by configuration (cache-only)")
 	}
+	rport, rsock := resolveRedisConn(in, ov)
 	var pws []string
 	if ov != nil && ov.Password != "" {
 		pws = append(pws, ov.Password)
@@ -75,7 +118,7 @@ func (r redisAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 	pws = append(pws, "")
 	ok := false
 	for _, p := range uniq(pws) {
-		in.Creds = Creds{Password: p, Origin: "env"}
+		in.Creds = Creds{Password: p, Origin: "env", Port: rport, Socket: rsock}
 		if out, err := r.run(ctx, e, in, "PING"); err == nil && out == "PONG" {
 			e.registerSecret(p)
 			ok = true
@@ -91,12 +134,33 @@ func (r redisAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 	if infoField(info, "redis_mode") == "cluster" {
 		return fail(in, "unsupported", "redis cluster mode is not supported")
 	}
-	save := configGet(r, ctx, e, in, "save")
-	aof := configGet(r, ctx, e, in, "appendonly")
+	save, saveErr := configGet(r, ctx, e, in, "save")
+	aof, aofErr := configGet(r, ctx, e, in, "appendonly")
 	in.Extra["aof"] = aof
 	in.Extra["save"] = save
 	e.registerSecret(in.Creds.Password)
-	if save == "" && aof != "yes" {
+	cacheOnly := false
+	switch {
+	case saveErr != nil || aofErr != nil:
+		// reinterpreted as persistent: a renamed/blocked CONFIG command (rename-command
+		// CONFIG "", or an ACL without @admin) says nothing about persistence, so treat the
+		// instance as persistent instead of silently skipping a real dataset.
+		msg := "CONFIG command unavailable; assuming persistent"
+		if saveErr == nil || aofErr == nil {
+			key := "save"
+			if saveErr == nil {
+				key = "appendonly"
+			}
+			msg = "CONFIG GET " + key + " failed; assuming persistent"
+		}
+		in.Note(msg)
+		if e.Log != nil {
+			e.Log.Printf("%s: %s", in.C.Name, msg)
+		}
+	case save == "" && aof != "yes":
+		cacheOnly = true
+	}
+	if cacheOnly {
 		// No persistence at all: the dataset is a cache and is skipped unless the operator
 		// explicitly asks for it. A forced cache-only Redis is backed up via BGSAVE/RDB.
 		if ov == nil || !ov.Force {
@@ -105,23 +169,29 @@ func (r redisAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 		in.Note("cache-only Redis forced by databases[].force")
 	}
 	if aof == "yes" {
-		in.Note("AOF enabled: backup uses a fresh RDB snapshot via replication sync; restore needs a manual AOF re-enable (see RESTORE.md)")
+		in.Note("AOF enabled: backup uses a fresh RDB snapshot via replication sync; stale AOF files are removed on restore (see RESTORE.md)")
 	}
 	in.DBs = []DBInfo{{Name: "dataset"}}
 	in.State = "ok"
 	return nil
 }
 
-func configGet(r redisAdapter, ctx context.Context, e *Env, in *Instance, key string) string {
+// configGet reads one CONFIG GET value. The error is returned rather than swallowed:
+// the caller must tell "persistence disabled" apart from "CONFIG not available".
+func configGet(r redisAdapter, ctx context.Context, e *Env, in *Instance, key string) (string, error) {
 	out, err := r.run(ctx, e, in, "CONFIG", "GET", key)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	l := lines([]byte(out))
-	if len(l) >= 2 {
-		return strings.TrimSpace(l[1])
+	if len(l) == 0 {
+		return "", fmt.Errorf("CONFIG GET %s: empty reply", key)
 	}
-	return ""
+	// An empty value is a legitimate answer ("save" is empty when RDB snapshots are off).
+	if len(l) < 2 {
+		return "", nil
+	}
+	return strings.TrimSpace(l[1]), nil
 }
 
 func infoField(info string, keys ...string) string {
@@ -190,6 +260,9 @@ func (r redisAdapter) RestoreDB(ctx context.Context, e *Env, in *Instance, _ DBI
 	if in.C.Running {
 		return errors.New("refusing to replace the dataset of a running redis; stop it first")
 	}
+	// A stale append-only file wins over dump.rdb at startup (appendonly yes), which would
+	// hide the restored snapshot and, with an empty AOF, wipe the dataset.
+	r.removeStaleAOF(ctx, e, in)
 	data, err := io.ReadAll(rd)
 	if err != nil {
 		return err
@@ -201,4 +274,26 @@ func (r redisAdapter) RestoreDB(ctx context.Context, e *Env, in *Instance, _ DBI
 	_ = tw.Close()
 	cmd := exec.CommandContext(ctx, e.D.Bin, "cp", "-", in.C.Name+":/data")
 	return runIn(cmd, &buf)
+}
+
+// aofCleanupScript drops the append-only files that would otherwise be replayed instead of
+// the restored dump.rdb.
+const aofCleanupScript = "rm -rf /data/appendonlydir /data/appendonly.aof*"
+
+// removeStaleAOF deletes leftover AOF files inside the container's /data. A stopped
+// container cannot be exec'd, so a throwaway container mounting the same volumes does the
+// removal. Missing files are fine (rm -f) and a failure here is recorded, never fatal:
+// the RDB copy is still the best available dataset.
+func (r redisAdapter) removeStaleAOF(ctx context.Context, e *Env, in *Instance) {
+	if in.C.Image == "" {
+		in.Note("cannot remove stale AOF files: container image unknown")
+		return
+	}
+	_, err := e.D.Run(ctx, "run", "--rm", "--network", "none", "--user", "0",
+		"--volumes-from", in.C.Name, "--entrypoint", "sh", in.C.Image, "-c", aofCleanupScript)
+	if err != nil {
+		in.Note("could not remove stale AOF files (" + err.Error() + "); an active AOF may override the restored RDB")
+		return
+	}
+	in.Note("removed stale AOF files before restoring dump.rdb")
 }

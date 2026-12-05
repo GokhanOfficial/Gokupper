@@ -406,7 +406,7 @@ case "$1:$2" in
     echo '[{"Id":"compose-id","Name":"/app","State":{"Running":true},"Config":{"Image":"test-app","Labels":{"com.docker.compose.project":"restore-test","com.docker.compose.project.working_dir":"%s","com.docker.compose.service":"app"}}},{"Id":"standalone-id","Name":"/standalone","State":{"Running":true},"Config":{"Image":"test-standalone"}}]'
     ;;
   diff:*|volume:ls|network:ls|compose:version) ;;
-  compose:-p) test "$GOKUPPER_TEST_DOCKER_MODE" != create ;;
+  compose:-p*) test "$GOKUPPER_TEST_DOCKER_MODE" != create ;;
   start:app) test "$GOKUPPER_TEST_DOCKER_MODE" != start ;;
   inspect:-f)
     if test "$GOKUPPER_TEST_DOCKER_MODE" = unhealthy; then

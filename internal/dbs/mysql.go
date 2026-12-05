@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+
+	"gokupper/internal/config"
 )
 
 type mysqlAdapter struct{}
@@ -37,8 +40,52 @@ func (mysqlAdapter) dumper(ctx context.Context, e *Env, in *Instance) string {
 	return ""
 }
 
+// connArgs builds the connection flags shared by the client and the dumper.
+func mysqlConnArgs(in *Instance) []string {
+	args := []string{"-u", in.Creds.User}
+	if in.Creds.Port > 0 {
+		args = append(args, "-P", strconv.Itoa(in.Creds.Port))
+	}
+	if in.Creds.Socket != "" {
+		args = append(args, "-S", in.Creds.Socket)
+	}
+	return args
+}
+
+// q runs a query with unescaped literal output. --raw is essential: without it the
+// client escapes tabs, newlines and non-printable bytes, which corrupts
+// caching_sha2_password hashes in SHOW CREATE USER (ERROR 1827 on restore) and
+// double-escapes backslashes in account names and grants.
 func (m mysqlAdapter) q(ctx context.Context, e *Env, in *Instance, sql string) ([]byte, error) {
-	return e.D.ExecOut(ctx, in.C.Name, myEnv(in), in.Extra["client"], "-u", in.Creds.User, "-N", "-B", "-e", sql)
+	args := append(mysqlConnArgs(in), "-N", "-B", "--raw", "-e", sql)
+	return e.D.ExecOut(ctx, in.C.Name, myEnv(in), append([]string{in.Extra["client"]}, args...)...)
+}
+
+// resolveMySQLConn decides the port/socket the client uses. Precedence:
+// databases[] override, container environment (MYSQL_TCP_PORT / MYSQL_UNIX_PORT),
+// the server command line, then the default port 3306.
+func resolveMySQLConn(in *Instance, ov *config.DBOverride) (port int, socket string) {
+	if ov != nil {
+		socket = strings.TrimSpace(ov.Socket)
+	}
+	if socket == "" {
+		toks := containerArgs(in.C)
+		socket = firstNonEmpty(sniffFlagValue(toks, "--socket", "-S"), in.C.Env["MYSQL_UNIX_PORT"])
+	}
+	if ov != nil && ov.Port > 0 {
+		port = validPort(ov.Port)
+	}
+	if port == 0 {
+		port = atoiPort(firstNonEmpty(in.C.Env["MYSQL_TCP_PORT"], in.C.Env["MARIADB_TCP_PORT"]))
+	}
+	if port == 0 {
+		toks := containerArgs(in.C)
+		port = firstNonZero(validPort(sniffFlagInt(toks, "--port", "-P")), atoiPort(sniffFlagValue(toks, "port")))
+	}
+	if port == 0 && socket == "" {
+		port = 3306
+	}
+	return port, socket
 }
 
 func mysqlLit(s string) string {
@@ -58,6 +105,7 @@ func (m mysqlAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 		return fail(in, "unsupported", "native mysql/mariadb client or dump tool missing in container")
 	}
 	ov := applyOverride(ctx, e, in)
+	mport, msock := resolveMySQLConn(in, ov)
 	pfx := "MYSQL"
 	if in.Kind == MariaDB {
 		pfx = "MARIADB"
@@ -79,7 +127,7 @@ func (m mysqlAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 	}
 	cands = append(cands, cand{"root", "", "empty-root"})
 	for _, c := range cands {
-		in.Creds = Creds{User: c.u, Password: c.p, Origin: c.o}
+		in.Creds = Creds{User: c.u, Password: c.p, Origin: c.o, Port: mport, Socket: msock}
 		if _, err := m.q(ctx, e, in, "SELECT 1"); err != nil {
 			continue
 		}
@@ -110,8 +158,9 @@ func (m mysqlAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 
 func (m mysqlAdapter) DumpDB(ctx context.Context, e *Env, in *Instance, db string, w io.Writer) error {
 	e.registerSecret(in.Creds.Password)
-	cmd := e.D.ExecCmd(ctx, in.C.Name, myEnv(in), false, in.Extra["dumper"], "-u", in.Creds.User,
+	args := append(mysqlConnArgs(in),
 		"--single-transaction", "--routines", "--triggers", "--events", "--hex-blob", "--default-character-set=utf8mb4", "--databases", db)
+	cmd := e.D.ExecCmd(ctx, in.C.Name, myEnv(in), false, append([]string{in.Extra["dumper"]}, args...)...)
 	return runTo(cmd, w, in.Creds.Password)
 }
 
@@ -157,11 +206,13 @@ func (m mysqlAdapter) DumpGlobals(ctx context.Context, e *Env, in *Instance, w i
 }
 
 func (m mysqlAdapter) RestoreGlobals(ctx context.Context, e *Env, in *Instance, r io.Reader) error {
-	cmd := e.D.ExecCmd(ctx, in.C.Name, myEnv(in), true, in.Extra["client"], "-u", in.Creds.User)
+	e.registerSecret(in.Creds.Password)
+	cmd := e.D.ExecCmd(ctx, in.C.Name, myEnv(in), true, append([]string{in.Extra["client"]}, mysqlConnArgs(in)...)...)
 	return runIn(cmd, r, in.Creds.Password)
 }
 
 func (m mysqlAdapter) RestoreDB(ctx context.Context, e *Env, in *Instance, db DBInfo, r io.Reader) error {
-	cmd := e.D.ExecCmd(ctx, in.C.Name, myEnv(in), true, in.Extra["client"], "-u", in.Creds.User)
+	e.registerSecret(in.Creds.Password)
+	cmd := e.D.ExecCmd(ctx, in.C.Name, myEnv(in), true, append([]string{in.Extra["client"]}, mysqlConnArgs(in)...)...)
 	return runIn(cmd, r, in.Creds.Password)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -17,25 +18,30 @@ func (mongoAdapter) DumpGlobals(context.Context, *Env, *Instance, io.Writer) (bo
 }
 func (mongoAdapter) RestoreGlobals(context.Context, *Env, *Instance, io.Reader) error { return nil }
 
+// encodeURIUserinfo percent-encodes a userinfo component for a connection URI.
+// url.QueryEscape encodes a space as "+", which is a literal plus inside URI
+// userinfo (the query-string convention does not apply there), so the password
+// would be sent wrong. Spaces must be "%20" instead.
+func encodeURIUserinfo(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+}
+
 func mongoURI(in *Instance, port string) string {
 	host := "localhost:" + port
 	if in.Creds.User == "" {
 		return "mongodb://" + host + "/?directConnection=true"
 	}
 	auth := firstNonEmpty(in.Creds.AuthDB, "admin")
-	return "mongodb://" + url.QueryEscape(in.Creds.User) + ":" + url.QueryEscape(in.Creds.Password) + "@" + host +
-		"/?authSource=" + url.QueryEscape(auth) + "&directConnection=true"
+	return "mongodb://" + encodeURIUserinfo(in.Creds.User) + ":" + encodeURIUserinfo(in.Creds.Password) + "@" + host +
+		"/?authSource=" + encodeURIUserinfo(auth) + "&directConnection=true"
 }
 
 func mongoPort(in *Instance) string {
-	toks := append(append([]string{}, in.C.Entrypoint...), in.C.Cmd...)
-	for i, t := range toks {
-		if t == "--port" && i+1 < len(toks) {
-			return toks[i+1]
-		}
-		if strings.HasPrefix(t, "--port=") {
-			return strings.TrimPrefix(t, "--port=")
-		}
+	if p := validPort(in.Creds.Port); p > 0 {
+		return strconv.Itoa(p)
+	}
+	if p := validPort(sniffFlagInt(containerArgs(in.C), "--port")); p > 0 {
+		return strconv.Itoa(p)
 	}
 	return "27017"
 }
@@ -77,6 +83,10 @@ func (m mongoAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 		return fail(in, "unsupported", "native tools missing in container: "+strings.Join(miss, ","))
 	}
 	ov := applyOverride(ctx, e, in)
+	mport := 0
+	if ov != nil {
+		mport = validPort(ov.Port)
+	}
 	type cand struct{ u, p, a, o string }
 	var cands []cand
 	if ov != nil && ov.User != "" {
@@ -89,7 +99,7 @@ func (m mongoAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 	}
 	cands = append(cands, cand{"", "", "", "no-auth"})
 	for _, c := range cands {
-		in.Creds = Creds{User: c.u, Password: c.p, AuthDB: c.a, Origin: c.o}
+		in.Creds = Creds{User: c.u, Password: c.p, AuthDB: c.a, Origin: c.o, Port: mport}
 		// listDatabases needs auth when enabled, so success proves the credential works.
 		out, err := m.eval(ctx, e, in, `db.adminCommand({listDatabases:1,nameOnly:true}).databases.map(d=>d.name).join("\n")`)
 		if err != nil {
@@ -142,7 +152,7 @@ func (mongoAdapter) DumpDB(ctx context.Context, e *Env, in *Instance, db string,
 		script += " --dumpDbUsersAndRoles"
 	}
 	cmd := e.D.ExecCmd(ctx, in.C.Name, env, false, "sh", "-c", script)
-	return runTo(cmd, w, in.Creds.Password, url.QueryEscape(in.Creds.Password))
+	return runTo(cmd, w, in.Creds.Password, encodeURIUserinfo(in.Creds.Password))
 }
 
 func (mongoAdapter) RestoreDB(ctx context.Context, e *Env, in *Instance, db DBInfo, r io.Reader) error {
@@ -153,5 +163,5 @@ func (mongoAdapter) RestoreDB(ctx context.Context, e *Env, in *Instance, db DBIn
 		script += " --restoreDbUsersAndRoles"
 	}
 	cmd := e.D.ExecCmd(ctx, in.C.Name, mongoEnv(in), true, "sh", "-c", script)
-	return runIn(cmd, r, in.Creds.Password, url.QueryEscape(in.Creds.Password))
+	return runIn(cmd, r, in.Creds.Password, encodeURIUserinfo(in.Creds.Password))
 }

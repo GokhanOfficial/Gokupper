@@ -13,6 +13,10 @@ import (
 	"strings"
 )
 
+// PAX record prefix whose extraction would grant Linux capabilities or MAC
+// labels (e.g. security.capability, security.selinux).
+const forbiddenXattrPAX = "SCHILY.xattr.security."
+
 // Rules describe where archive members are allowed to live.
 type Rules struct {
 	// Prefixes: members must equal one of these or be below it (relative, slash separated).
@@ -58,8 +62,10 @@ func (r Rules) allows(c string) bool {
 }
 
 // ValidateArchive scans a .tar.gz and rejects malicious or misplaced members:
-// traversal, absolute names, device nodes, members outside the expected location,
-// hardlinks pointing outside, and any member written *through* a symlink created earlier in the archive.
+// traversal, absolute names, device nodes, FIFOs, setuid/setgid executables,
+// PAX security.* xattrs (file capabilities/MAC labels), members outside the
+// expected location, hardlinks pointing outside, and any member written
+// *through* a symlink created earlier in the archive.
 func ValidateArchive(file string, rules Rules) (int, error) {
 	f, err := os.Open(file)
 	if err != nil {
@@ -94,8 +100,20 @@ func ValidateArchive(file string, rules Rules) (int, error) {
 				return n, fmt.Errorf("member %q would be written through a symlink", h.Name)
 			}
 		}
+		// Privilege-carrying modes and security.* xattrs are rejected before extraction:
+		// tar would otherwise hand setuid/setgid bits or Linux capabilities to a file
+		// this host then executes. Benign directory SGID (02000, shared group inheritance)
+		// and standard POSIX ACLs (SCHILY.acl.*) are preserved.
+		if h.Mode&0o4000 != 0 || (h.Typeflag != tar.TypeDir && h.Mode&0o2000 != 0) {
+			return n, fmt.Errorf("member %q has forbidden setuid/setgid bit (mode %04o)", h.Name, h.Mode&0o7777)
+		}
+		for k := range h.PAXRecords {
+			if strings.HasPrefix(k, forbiddenXattrPAX) {
+				return n, fmt.Errorf("member %q carries forbidden PAX attribute %s", h.Name, k)
+			}
+		}
 		switch h.Typeflag {
-		case tar.TypeReg, tar.TypeDir, tar.TypeFifo, tar.TypeGNUSparse, tar.TypeXGlobalHeader:
+		case tar.TypeReg, tar.TypeDir, tar.TypeGNUSparse, tar.TypeXGlobalHeader:
 		case tar.TypeSymlink:
 			symlinks[c] = true
 		case tar.TypeLink:

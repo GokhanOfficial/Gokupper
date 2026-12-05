@@ -118,6 +118,10 @@ func (e *Engine) createDocker(ctx context.Context) error {
 			e.manual = append(e.manual, fmt.Sprintf("container %s (image %s) was not created by Docker Compose; recreate it manually (inventory is in the set's recovery/docker-inventory archive)", c.Name, c.Image))
 			continue
 		}
+		if err := validProjectName(c.ComposeProject); err != nil {
+			e.manual = append(e.manual, fmt.Sprintf("container %s was not created: %v", c.Name, err))
+			continue
+		}
 		if projects[c.ComposeProject] == nil {
 			projects[c.ComposeProject] = &proj{dir: e.rebase(c.ComposeDir), files: nil}
 			for _, f := range c.ComposeFiles {
@@ -133,9 +137,11 @@ func (e *Engine) createDocker(ctx context.Context) error {
 	var failures []error
 	for _, n := range names {
 		p := projects[n]
-		args := []string{"compose", "-p", n, "--project-directory", p.dir}
+		// Values are attached with "=" so a leading dash can never be read as
+		// another docker flag.
+		args := []string{"compose", "-p=" + n, "--project-directory=" + p.dir}
 		for _, f := range p.files {
-			args = append(args, "-f", f)
+			args = append(args, "-f="+f)
 		}
 		args = append(args, "create", "--no-recreate")
 		e.pf("[docker] compose create %s\n", n)
@@ -145,6 +151,20 @@ func (e *Engine) createDocker(ctx context.Context) error {
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// validProjectName rejects project names docker would misparse or that could
+// smuggle a second argv entry into the command line.
+func validProjectName(name string) error {
+	switch {
+	case name == "":
+		return errors.New("empty compose project name")
+	case strings.HasPrefix(name, "-"):
+		return fmt.Errorf("compose project name %q starts with a dash", name)
+	case strings.ContainsAny(name, "\r\n"):
+		return fmt.Errorf("compose project name %q contains a line break", name)
+	}
+	return nil
 }
 
 func (e *Engine) health(ctx context.Context, name string) error {
@@ -373,7 +393,7 @@ func (e *Engine) restoreConfig(ctx context.Context, r model.SourceResult) error 
 		if err := os.MkdirAll(stage, 0o700); err != nil {
 			return err
 		}
-		if err := e.tarExtract(r.Source.ID, f.Name(), stage, "--exclude=config.json"); err != nil {
+		if err := e.tarExtract(ctx, r.Source.ID, f.Name(), stage, "--exclude=config.json"); err != nil {
 			return err
 		}
 		e.manual = append(e.manual, "systemd units were extracted to "+stage+"; install with install.sh (re-run) then `gokupper apply-config`")

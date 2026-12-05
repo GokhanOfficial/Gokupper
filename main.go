@@ -655,13 +655,18 @@ func cmdUpdate(ctx context.Context, args []string) error {
 		if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 			return fmt.Errorf("GOKUPPER_UPDATE_API_BASE: %q is not an absolute http(s) URL", apiBase)
 		}
+		// The override exists only so end-to-end tests can point the updater at a local
+		// httptest server. Restricting it to loopback means a rogue environment variable in
+		// production can never redirect `gokupper update` (or leak GITHUB_TOKEN) to an
+		// external host.
+		if !isLoopbackHost(u.Hostname()) {
+			return fmt.Errorf("GOKUPPER_UPDATE_API_BASE: refusing non-loopback host %q (test hook is restricted to localhost)", u.Hostname())
+		}
 		client.APIBase = strings.TrimRight(apiBase, "/")
 		client.AllowedHosts = append(client.AllowedHosts, u.Hostname())
 		// Plain HTTP is only ever allowed for a loopback test server; TLS stays mandatory
 		// for every real endpoint.
-		if isLoopbackHost(u.Hostname()) {
-			client.RequireTLS = false
-		}
+		client.RequireTLS = false
 	}
 
 	opts := update.Options{

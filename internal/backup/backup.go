@@ -117,6 +117,9 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 				return nil, fmt.Errorf("cannot recover interrupted backup: %w", err)
 			}
 			r.Log.Printf("WARNING: ignoring the stale backup journal as requested: %v", err)
+			if len(r.journal.Stopped) > 0 {
+				r.Log.Printf("MANUAL ACTION REQUIRED: discarding the journal while these containers may still be stopped: %s (start them with `docker start <name>`)", strings.Join(r.journal.Stopped, ", "))
+			}
 			if err := os.Remove(r.statePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 				r.Log.Printf("WARNING: could not remove the stale backup journal: %v", err)
 			}
@@ -168,6 +171,12 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 			}
 		}
 		if len(want) > 0 {
+			if !opts.DryRun {
+				// The run already marked status.json as running: leaving it there after an
+				// unknown --source id is returned would look like a backup that never ends (P2-3).
+				r.Status.AddError(status.ErrBackupFailed)
+				r.finishFailed(start)
+			}
 			return nil, fmt.Errorf("unknown source id(s): %v (see `gokupper discover`)", keys(want))
 		}
 		plan = sel

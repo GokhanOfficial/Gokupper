@@ -10,7 +10,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"gokupper/internal/sysutil"
 )
+
+// maxConcurrentLimit bounds parallel archive jobs: a larger value only multiplies
+// RAM/IO pressure on the same small server.
+const maxConcurrentLimit = 16
 
 type Rclone struct {
 	Remote           string   `json:"remote"`
@@ -62,6 +68,12 @@ type DBOverride struct {
 	PasswordFile string `json:"password_file,omitempty"`
 	Database     string `json:"database,omitempty"`
 	AuthDatabase string `json:"auth_database,omitempty"`
+	// Port overrides the TCP port sniffed from the container command line
+	// (0 = sniff / engine default).
+	Port int `json:"port,omitempty"`
+	// Socket overrides the unix socket path the client connects to
+	// ("" = TCP on Port).
+	Socket string `json:"socket,omitempty"`
 	// Force backs up a source that is skipped by default (cache-only Redis with no
 	// persistence configured) instead of silently ignoring it.
 	Force bool `json:"force,omitempty"`
@@ -235,6 +247,9 @@ func (c *Config) Validate() error {
 	if c.MaxConcurrent < 1 {
 		c.MaxConcurrent = 1
 	}
+	if c.MaxConcurrent > maxConcurrentLimit {
+		c.MaxConcurrent = maxConcurrentLimit
+	}
 	if c.Timeouts.Retries < 0 {
 		return fmt.Errorf("timeouts.retries must be >= 0")
 	}
@@ -286,6 +301,14 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("strategies: unknown action %q", s.Action)
 		}
 	}
+	for _, o := range c.Databases {
+		if o.Port < 0 || o.Port > 65535 {
+			return fmt.Errorf("databases: port for %q must be 0..65535 (0 = auto)", o.Container)
+		}
+		if strings.ContainsAny(o.Socket, "\x00\r\n") {
+			return fmt.Errorf("databases: socket for %q must not contain control characters", o.Container)
+		}
+	}
 	if c.Update.Repo != "" && !repoRe.MatchString(c.Update.Repo) {
 		return fmt.Errorf("update.repo: %q must look like owner/name", c.Update.Repo)
 	}
@@ -300,17 +323,14 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// Save writes the config atomically with 0600 permissions.
+// Save writes the config atomically with 0600 permissions: the temporary file is
+// created O_EXCL, fsynced and renamed, so a crash never leaves a half-written config.
 func (c *Config) Save(path string) error {
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return sysutil.WriteFileAtomic(path, append(b, '\n'), 0o600)
 }
 
 // Override finds the DB override for a container name.

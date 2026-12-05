@@ -175,7 +175,28 @@ func (r *Runner) prepConfig() (*prepared, error) {
 	return &prepared{stream.FilesProducer(entries), func() {}}, nil
 }
 
+// inventorySources returns a copy of the discovered sources taken under r.mu. Stage workers
+// mutate s.State, s.Reason and s.Notes while holding r.mu, so inventory.json must never marshal
+// the live pointers (P2-4: data race under max_concurrent > 1).
+func (r *Runner) inventorySources() []model.Source {
+	if r.Inv == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]model.Source, 0, len(r.Inv.Sources))
+	for _, s := range r.Inv.Sources {
+		c := *s
+		c.Notes = append([]string(nil), s.Notes...)
+		out = append(out, c)
+	}
+	return out
+}
+
 func (r *Runner) prepInventory() (*prepared, error) {
+	if r.Inv == nil {
+		return nil, errors.New("no discovery inventory for the docker inventory source")
+	}
 	inv := *r.Inv
 	var keepC []dockerx.Container
 	for _, c := range inv.Containers {
@@ -205,7 +226,7 @@ func (r *Runner) prepInventory() (*prepared, error) {
 		}
 		insts = append(insts, x)
 	}
-	doc := map[string]any{"time": inv.Time, "docker_version": inv.DockerVersion, "sources": inv.Sources, "dependencies": inv.Deps, "notes": inv.Notes, "database_instances": insts}
+	doc := map[string]any{"time": inv.Time, "docker_version": inv.DockerVersion, "sources": r.inventorySources(), "dependencies": inv.Deps, "notes": inv.Notes, "database_instances": insts}
 	entries := []stream.Entry{
 		{Name: "inventory.json", Data: j(doc)},
 		{Name: "containers.json", Data: raws(len(inv.Containers), func(i int) json.RawMessage { return inv.Containers[i].Raw })},
@@ -295,8 +316,14 @@ func (r *Runner) prepSQLite(ctx context.Context, s *model.Source) (*prepared, er
 	// quote-free file name from os.CreateTemp (GK-15: never interpolate quotes into .backup).
 	base := filepath.Base(tmp)
 	timeoutMS := r.sqliteBusyMS()
-	if !sqliteReadersOK(ctx, s.Path) {
-		// A permanent EXCLUSIVE lock never yields to the busy timeout: do not stall for minutes.
+	if !sqliteReadersOK(ctx, s.Path) && isSQLiteWAL(s.Path) {
+		// Only on a WAL database is a blocked reader proof of a permanent exclusive lock
+		// (Anki-style locking_mode=EXCLUSIVE): no normal write transaction ever blocks a
+		// -readonly reader there. Such a lock never yields to the busy timeout, so do not stall
+		// for minutes and do not spend outer retries on it.
+		// A rollback-journal database is different: BEGIN EXCLUSIVE legitimately blocks readers
+		// for the duration of the transaction, so the full configured busy timeout must stand or
+		// transient locks would be misclassified as permanent (P2-1).
 		timeoutMS = min(timeoutMS, 10000)
 	}
 	cmd := exec.CommandContext(ctx, "sqlite3", "-bail", s.Path, fmt.Sprintf(".timeout %d", timeoutMS), ".backup main "+base)
@@ -352,8 +379,9 @@ func (r *Runner) sqliteBusyMS() int {
 }
 
 // sqliteReadersOK probes the database with a short read-only connection. A normal write
-// transaction on a WAL database never blocks a reader, so a locked probe means the lock is
-// exclusive and permanent (Anki-style locking_mode=EXCLUSIVE) instead of transient.
+// transaction on a WAL database never blocks a reader, so a locked probe there means the lock is
+// exclusive and permanent (Anki-style locking_mode=EXCLUSIVE) instead of transient. The caller
+// must only draw that conclusion when isSQLiteWAL reports true (P2-1).
 func sqliteReadersOK(ctx context.Context, path string) bool {
 	out, err := exec.CommandContext(ctx, "sqlite3", "-readonly", path, ".timeout 5000", "PRAGMA schema_version;").CombinedOutput()
 	if err == nil {
@@ -396,6 +424,26 @@ func (r *Runner) sqliteLockedFallback(s *model.Source, tmp string) error {
 	}
 	s.Note("sqlite locked fallback copy used (exclusive lock held, -wal empty)")
 	return nil
+}
+
+// isSQLiteWAL reports whether the database file uses the WAL journal mode, read from the 100-byte
+// SQLite header: write version and read version are both 2 in WAL mode, 1 in rollback-journal
+// mode. An unreadable or non-SQLite file is reported as "not WAL", which only keeps the
+// conservative full busy timeout.
+func isSQLiteWAL(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := make([]byte, 100)
+	if _, err := io.ReadFull(f, h); err != nil {
+		return false
+	}
+	if string(h[:16]) != "SQLite format 3\x00" {
+		return false
+	}
+	return h[18] == 2 && h[19] == 2
 }
 
 // checkSQLiteHeader rejects anything that is not a SQLite database file.

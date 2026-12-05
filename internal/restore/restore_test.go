@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -301,9 +302,11 @@ func TestCreateDockerRebasesComposePaths(t *testing.T) {
 			got := " " + strings.Join(calls[0], " ") + " "
 			for _, want := range []string{
 				" compose ",
-				" --project-directory " + tc.wantDir + " ",
-				" -f " + filepath.Join(tc.wantDir, "docker-compose.yml") + " ",
-				" -f " + filepath.Join(tc.wantDir, "override.yml") + " ",
+				// Values are attached with "=": a value can never be read as a flag.
+				" -p=app ",
+				" --project-directory=" + tc.wantDir + " ",
+				" -f=" + filepath.Join(tc.wantDir, "docker-compose.yml") + " ",
+				" -f=" + filepath.Join(tc.wantDir, "override.yml") + " ",
 			} {
 				if !strings.Contains(got, want) {
 					t.Errorf("docker argv %v does not contain %q", calls[0], want)
@@ -382,8 +385,19 @@ func TestPkgManagerMappings(t *testing.T) {
 	if got := strings.Join(byName["apt-get"].installArgs([]string{"docker.io", "sqlite3"}), " "); got != "install -y docker.io sqlite3" {
 		t.Errorf("apt-get install argv = %q", got)
 	}
-	if got := strings.Join(byName["pacman"].installArgs([]string{"docker"}), " "); got != "-S --noconfirm docker" {
+	if got := strings.Join(byName["pacman"].installArgs([]string{"docker"}), " "); got != "-Sy --noconfirm docker" {
 		t.Errorf("pacman install argv = %q", got)
+	}
+	// A host that never synced its package databases cannot resolve a name, so
+	// pacman refreshes them as part of the install and apt refreshes up front.
+	if got := byName["apt-get"].refreshArgs(); !slices.Equal(got, []string{"apt-get", "update"}) {
+		t.Errorf("apt-get refresh argv = %v, want apt-get update", got)
+	}
+	if got := byName["apt-get"].installArgs(nil); strings.Join(got, " ") != "install -y" {
+		t.Errorf("apt-get install argv without packages = %v", got)
+	}
+	if got := byName["pacman"].refreshArgs(); got != nil {
+		t.Errorf("pacman refresh argv = %v, want none (it uses -Sy)", got)
 	}
 	// The dry-run plan must never pick the v1 helper for apt.
 	if got := byName["apt-get"].planned([]string{toolCompose, toolDocker}); !slices.Equal(got, []string{"docker.io", "docker-compose-v2"}) {
@@ -796,7 +810,10 @@ func TestInstallDepsUsesDetectedManagerAndReprobes(t *testing.T) {
 			f.e.opts = Options{InstallDeps: true, FilesOnly: true, Root: "/", Overwrite: true}
 
 			argvLog := filepath.Join(f.dir, "apt.argv")
-			f.writeScript("apt-get", "#!/bin/sh\nprintf '%s\\n' \"$*\" > \""+argvLog+"\"\nexit "+tc.aptExit+"\n")
+			updateLog := filepath.Join(f.dir, "apt.update")
+			// `apt-get update` runs once up front and must succeed; only the install
+			// carries the exit code under test.
+			f.writeScript("apt-get", "#!/bin/sh\nif [ \"$1\" = update ]; then printf '%s\\n' \"$*\" > \""+updateLog+"\"; exit 0; fi\nprintf '%s\\n' \"$*\" > \""+argvLog+"\"\nexit "+tc.aptExit+"\n")
 			f.writeScript("apt-cache", "#!/bin/sh\nexit 1\n")
 			// A PATH without tar makes the dependency check fail; the helpers the
 			// fake rclone needs are shimmed in explicitly.
@@ -834,6 +851,352 @@ func TestInstallDepsUsesDetectedManagerAndReprobes(t *testing.T) {
 			if got := strings.TrimSpace(string(argv)); got != "install -y tar" {
 				t.Errorf("apt-get argv = %q, want %q", got, "install -y tar")
 			}
+			upd, err := os.ReadFile(updateLog)
+			if err != nil {
+				t.Fatalf("apt-get update was not called: %v", err)
+			}
+			if got := strings.TrimSpace(string(upd)); got != "update" {
+				t.Errorf("apt-get update argv = %q", got)
+			}
 		})
+	}
+}
+
+// ---- P1: restoreSQLite must not follow a manifest-supplied path out of its root ----
+
+func TestRestoreSQLiteRejectsUnsafePaths(t *testing.T) {
+	db := sqliteDB(t)
+	cases := []struct {
+		name string
+		src  model.Source
+	}{
+		{
+			name: "traversal in source path",
+			src:  model.Source{ID: "data-app-db", Kind: model.KindSQLite, Name: "app.db", Path: "../../etc/evil"},
+		},
+		{
+			name: "traversal in volume relpath",
+			src: model.Source{
+				ID: "data-app-db", Kind: model.KindSQLite, Name: "app.db",
+				Path: "/srv/data/app.db", Volume: "app-data",
+				Meta: map[string]string{"volume_relpath": "../../../etc/evil"},
+			},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.withTmp()
+			f.e.opts = Options{Root: filepath.Join(f.dir, "root"), Overwrite: true}
+			meta := mustJSON(t, map[string]any{"source_id": "data-app-db", "kind": "sqlite"})
+			rec := f.archive("data/app/database.sqlite.tar.gz", tarGz(t,
+				gzEntry{"meta.json", meta},
+				gzEntry{"database.sqlite", db},
+			))
+			r := model.SourceResult{Source: c.src, Archive: rec}
+
+			err := f.e.restoreSQLite(context.Background(), r)
+			if err == nil {
+				t.Fatal("unsafe destination was accepted")
+			}
+			if !strings.Contains(err.Error(), "unsafe path") {
+				t.Fatalf("error %q does not explain the unsafe path", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(f.dir, "etc", "evil")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("restore wrote outside its root: %v", statErr)
+			}
+			if f.e.extracting[r.Source.ID] {
+				t.Error("a rejected path must not journal an extraction")
+			}
+		})
+	}
+}
+
+// ---- P1: archive metadata must never re-apply setuid/setgid to a restored file ----
+
+func TestRestoreSQLiteMasksPrivilegedMode(t *testing.T) {
+	db := sqliteDB(t)
+	f := newFixture(t)
+	f.withTmp()
+	f.e.opts = Options{Root: filepath.Join(f.dir, "root"), Overwrite: true}
+	meta := mustJSON(t, map[string]any{"source_id": "data-app-db", "kind": "sqlite", "mode": 0o4755})
+	rec := f.archive("data/app/database.sqlite.tar.gz", tarGz(t,
+		gzEntry{"meta.json", meta},
+		gzEntry{"database.sqlite", db},
+	))
+	r := model.SourceResult{
+		Source:  model.Source{ID: "data-app-db", Kind: model.KindSQLite, Name: "app.db", Path: "/srv/data/app.db"},
+		Archive: rec,
+	}
+	if err := f.e.restoreSQLite(context.Background(), r); err != nil {
+		t.Fatalf("restoreSQLite: %v", err)
+	}
+	st, err := os.Stat(filepath.Join(f.e.opts.Root, "srv/data/app.db"))
+	if err != nil {
+		t.Fatalf("restored database missing: %v", err)
+	}
+	if st.Mode().Perm() != 0o755 {
+		t.Errorf("restored mode = %04o, want 0755 (setuid bit masked)", st.Mode().Perm())
+	}
+	if st.Mode()&os.ModeSetuid != 0 || st.Mode()&os.ModeSetgid != 0 {
+		t.Errorf("restored mode %v still carries setuid/setgid", st.Mode())
+	}
+}
+
+// ---- P2: a multi-archive preflight makes one recursive listing, not one call per archive ----
+
+// recordingRcloneScript logs every invocation and answers lsjson with the real
+// sizes of $FAKE_REMOTE, emitting recursive paths when -R is given (exactly as
+// rclone reports paths relative to the directory it was given).
+const recordingRcloneScript = `#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_RCLONE_LOG"
+cmd="$1"
+shift
+case "$cmd" in
+lsjson)
+	rec=0
+	if [ "$1" = "-R" ]; then rec=1; shift; fi
+	dir="$FAKE_REMOTE/${1#*:}"
+	if [ "$rec" = 1 ]; then files=$(find "$dir" -type f | sort); else files=$(find "$dir" -maxdepth 1 -type f | sort); fi
+	out=''
+	sep=''
+	for f in $files; do
+		rel=${f#$dir/}
+		n=$(basename "$f")
+		s=$(stat -c %s "$f")
+		out="$out$sep{\"Path\":\"$rel\",\"Name\":\"$n\",\"Size\":$s,\"IsDir\":false}"
+		sep=','
+	done
+	printf '[%s]' "$out"
+	;;
+cat)
+	exec cat "$FAKE_REMOTE/${1#*:}"
+	;;
+*)
+	echo "recording rclone: unsupported subcommand $cmd" >&2
+	exit 1
+	;;
+esac
+`
+
+func readLines(t *testing.T, p string) []string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read %s: %v", p, err)
+	}
+	var out []string
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if l != "" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func TestPreflightBatchesRemoteSizeChecks(t *testing.T) {
+	f := newFixture(t)
+	log := filepath.Join(f.dir, "rclone.log")
+	t.Setenv("FAKE_RCLONE_LOG", log)
+	f.writeScript("rclone", recordingRcloneScript)
+	f.e.opts = Options{FilesOnly: true, Root: "/", Overwrite: true}
+
+	cs := map[string]repo.FileSum{}
+	var srcs []model.SourceResult
+	for i, rel := range []string{"recovery/files-a.tar.gz", "recovery/files-b.tar.gz", "projects/app.tar.gz"} {
+		rec := f.archive(rel, tarGz(t, gzEntry{"srv/app/a.txt", []byte("payload")}))
+		cs[rel] = repo.FileSum{SHA256: rec.SHA256, Size: rec.Size}
+		srcs = append(srcs, model.SourceResult{
+			Source:  model.Source{ID: fmt.Sprintf("src-%d", i), Kind: model.KindFiles, Name: rel, Path: "/srv/app"},
+			Archive: rec,
+		})
+	}
+	f.e.cs = &repo.Checksums{Files: cs}
+
+	if err := f.e.preflight(context.Background(), srcs); err != nil {
+		t.Fatalf("preflight: %v", err)
+	}
+	if got := readLines(t, log); len(got) != 1 || !strings.HasPrefix(got[0], "lsjson -R ") {
+		t.Fatalf("preflight issued %d remote calls, want exactly one recursive listing: %v", len(got), got)
+	}
+
+	// The single listing is authoritative: a wrong size fails without a second call.
+	if err := os.Remove(log); err != nil {
+		t.Fatal(err)
+	}
+	srcs[0].Archive.Size++
+	err := f.e.preflight(context.Background(), srcs)
+	if err == nil || !strings.Contains(err.Error(), "wrong size") {
+		t.Fatalf("preflight with a wrong archive size = %v", err)
+	}
+	if got := readLines(t, log); len(got) != 1 {
+		t.Fatalf("size mismatch triggered %d remote calls: %v", len(got), got)
+	}
+	srcs[0].Archive.Size--
+
+	// A single-archive preflight keeps asking for that one object.
+	if err := os.Remove(log); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.preflight(context.Background(), srcs[:1]); err != nil {
+		t.Fatalf("single-archive preflight: %v", err)
+	}
+	if got := readLines(t, log); len(got) != 1 || strings.HasPrefix(got[0], "lsjson -R ") {
+		t.Fatalf("single-archive preflight remote calls = %v, want one non-recursive listing", got)
+	}
+}
+
+// ---- P2: --resume --overwrite repairs an interrupted extraction ----
+
+func (f *fixture) writeJournal(st restoreState) {
+	f.t.Helper()
+	if err := os.MkdirAll(filepath.Join(f.home, "state"), 0o700); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := sysutil.WriteFileAtomic(f.e.statePath(), mustJSON(f.t, st), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func TestResumeRefusesInterruptedExtractionWithoutOverwrite(t *testing.T) {
+	f := newFixture(t)
+	f.e.opts = Options{Resume: true, Root: "/"}
+	f.writeJournal(restoreState{
+		SetID:      testSetID,
+		Target:     f.e.targetForOverwrite(false),
+		Done:       []string{"src-a"},
+		Extracting: []string{"src-b"},
+	})
+	err := f.e.loadProgress()
+	if err == nil || !strings.Contains(err.Error(), "interrupted during extraction") {
+		t.Fatalf("resume without --overwrite = %v, want the interrupted-extraction error", err)
+	}
+	if len(f.e.done) != 0 || len(f.e.extracting) != 0 {
+		t.Fatalf("a refused resume adopted progress: done=%v extracting=%v", f.e.done, f.e.extracting)
+	}
+}
+
+func TestResumeOverwriteRecoversInterruptedExtraction(t *testing.T) {
+	// The interrupted run may have been started with or without --overwrite;
+	// adding the flag later must not throw the recorded progress away.
+	for _, tc := range []struct {
+		name         string
+		journalFlags Options
+	}{
+		{"interrupted without overwrite", Options{Root: "/"}},
+		{"interrupted with overwrite", Options{Root: "/", Overwrite: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.e.opts = tc.journalFlags
+			f.writeJournal(restoreState{
+				SetID:      testSetID,
+				Target:     f.e.restoreTarget(),
+				Done:       []string{"src-a", "src-b"},
+				Extracting: []string{"src-b"},
+			})
+			f.e.opts = Options{Resume: true, Overwrite: true, Root: "/"}
+			if err := f.e.loadProgress(); err != nil {
+				t.Fatalf("resume with --overwrite: %v", err)
+			}
+			if !f.e.done["src-a"] {
+				t.Errorf("completed source src-a was not kept: %v", f.e.done)
+			}
+			if f.e.done["src-b"] {
+				t.Errorf("interrupted source src-b was treated as restored: %v", f.e.done)
+			}
+			if !f.e.extracting["src-b"] {
+				t.Errorf("interrupted source src-b is not marked for re-extraction: %v", f.e.extracting)
+			}
+			if !strings.Contains(f.out.String(), "resuming interrupted extraction of src-b with --overwrite") {
+				t.Errorf("resume notice missing:\n%s", f.out.String())
+			}
+			st := f.journal()
+			if len(st.Extracting) != 1 || st.Extracting[0] != "src-b" {
+				t.Errorf("journal lost the pending extraction: %+v", st)
+			}
+		})
+	}
+}
+
+// ---- P3: compose invocations cannot be turned into extra flags ----
+
+func TestCreateDockerRefusesUnsafeProjectNames(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		project string
+		want    string
+	}{
+		{"leading dash", "--privileged", "starts with a dash"},
+		{"line break", "app\n--volume=/:/host", "line break"},
+		{"carriage return", "app\r-x", "line break"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.e.opts = Options{Root: "/", Overwrite: true}
+			f.e.inv = &invDoc{}
+			f.e.conts = []dockerx.Container{{
+				Name:           "app-web-1",
+				Running:        true,
+				ComposeProject: tc.project,
+				ComposeDir:     "/srv/apps/app",
+				ComposeFiles:   []string{"/srv/apps/app/docker-compose.yml"},
+			}}
+			if err := f.e.createDocker(context.Background()); err != nil {
+				t.Fatalf("createDocker: %v", err)
+			}
+			if calls := f.dockerCalls(); len(calls) != 0 {
+				t.Fatalf("an unsafe project name reached docker: %v", calls)
+			}
+			joined := strings.Join(f.e.manual, "\n")
+			if !strings.Contains(joined, tc.want) {
+				t.Errorf("manual actions %q do not explain the rejection (%q)", joined, tc.want)
+			}
+		})
+	}
+}
+
+// ---- P2: apt lists are refreshed before probing and installing ----
+
+func TestPreflightRefreshesAptListsBeforeProbeAndInstall(t *testing.T) {
+	f := newFixture(t)
+	rec := f.archive("recovery/files-src-files.tar.gz", tarGz(t, gzEntry{"srv/app/a.txt", []byte("a")}))
+	f.e.cs = &repo.Checksums{Files: map[string]repo.FileSum{rec.Path: {SHA256: rec.SHA256, Size: rec.Size}}}
+	f.e.opts = Options{InstallDeps: true, Root: "/", Overwrite: true}
+
+	log := filepath.Join(f.dir, "pkg.log")
+	f.writeScript("apt-get", "#!/bin/sh\nprintf 'apt-get %s\\n' \"$*\" >> \""+log+"\"\nexit 0\n")
+	f.writeScript("apt-cache", "#!/bin/sh\nprintf 'apt-cache %s\\n' \"$*\" >> \""+log+"\"\nexit 0\n")
+	// docker is present but ships no Compose v2 plugin, so the plugin is missing
+	// and its two candidate packages have to be probed.
+	f.writeScript("docker", "#!/bin/sh\nif [ \"$1\" = compose ]; then exit 1; fi\nexit 0\n")
+
+	shim := filepath.Join(f.dir, "shim")
+	if err := os.MkdirAll(shim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"basename", "stat", "cat", "tar"} {
+		real, err := exec.LookPath(tool)
+		if err != nil {
+			t.Skipf("%s is not available", tool)
+		}
+		if err := os.Symlink(real, filepath.Join(shim, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+f.bin)
+
+	srcs := []model.SourceResult{{Source: model.Source{ID: "src-files", Kind: model.KindFiles, Name: "app", Path: "/srv/app"}, Archive: rec}}
+	err := f.e.preflight(context.Background(), srcs)
+	// The fake docker never gains the plugin, so the post-install probe fails.
+	if err == nil || !strings.Contains(err.Error(), "still missing") {
+		t.Fatalf("preflight = %v, want a missing-tool error after installation", err)
+	}
+	want := []string{"apt-get update", "apt-cache show docker-compose-v2", "apt-get install -y docker-compose-v2"}
+	if got := readLines(t, log); !slices.Equal(got, want) {
+		t.Fatalf("package manager calls = %v, want %v", got, want)
+	}
+	if !strings.Contains(f.out.String(), "refreshing package lists: apt-get update") {
+		t.Errorf("refresh was not reported:\n%s", f.out.String())
 	}
 }
