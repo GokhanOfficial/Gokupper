@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gokupper/internal/rclone"
@@ -274,5 +276,55 @@ func TestGzipHeaderLevel(t *testing.T) {
 	}
 	if _, err := GzipHeaderLevel(bytesReader([]byte{0x1f, 0x8b})); err == nil {
 		t.Fatal("truncated header must fail")
+	}
+}
+
+func fakeBin(t *testing.T, script string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "fake")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestTarExit1IsWarningExit2IsFatal(t *testing.T) {
+	c, _ := rc(t)
+	warn := fakeBin(t, "echo data\necho 'tar: x/f: file changed as we read it' >&2\nexit 1\n")
+	res, err := Upload(context.Background(), c, "x/w.tar.gz", 1, TarProducer(TarOpts{Bin: warn, Root: "/", Names: []string{"x"}}))
+	if err != nil {
+		t.Fatalf("tar exit 1 must be tolerated: %v", err)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "file changed") {
+		t.Fatalf("warning missing: %v", res.Warnings)
+	}
+	fatal := fakeBin(t, "echo 'tar: I/O error' >&2\nexit 2\n")
+	if _, err := Upload(context.Background(), c, "x/f.tar.gz", 1, TarProducer(TarOpts{Bin: fatal, Root: "/", Names: []string{"x"}})); err == nil {
+		t.Fatal("tar exit 2 must fail the upload")
+	}
+}
+
+// When rclone dies mid-stream (e.g. HTTP 429), tar is killed by SIGPIPE. The reported error must be
+// the rclone failure so that it is classified and backed off as rate limiting.
+func TestRcloneFailureReportedOverBrokenPipe(t *testing.T) {
+	c, _ := rc(t)
+	c.Bin = fakeBin(t, "exec 0<&-\necho 'googleapi: got HTTP response code 429' >&2\nexit 1\n")
+	big := t.TempDir()
+	buf := make([]byte, 1<<20)
+	f, err := os.Create(filepath.Join(big, "big"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 16; i++ {
+		_, _ = rand.Read(buf)
+		f.Write(buf)
+	}
+	f.Close()
+	_, err = Upload(context.Background(), c, "x/p.tar.gz", 1, TarProducer(TarOpts{Root: big, Names: []string{"big"}}))
+	if err == nil {
+		t.Fatal("expected failure")
+	}
+	if !rclone.IsRateLimited(err) || !strings.Contains(err.Error(), "rclone rcat failed") {
+		t.Fatalf("rclone root cause not surfaced: %v", err)
 	}
 }

@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"os/exec"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -126,6 +129,66 @@ func (c *Client) out(ctx context.Context, sub ...string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// Rate-limit backoff bounds: Google Drive and similar backends need far longer than the
+// configured base backoff once they answer HTTP 429 / rateLimitExceeded.
+const (
+	RateLimitMinBackoff = 30 * time.Second
+	MaxBackoff          = 5 * time.Minute
+)
+
+var (
+	backoffJitter = func() float64 { return rand.Float64()*0.4 - 0.2 }
+	retryAfter    = regexp.MustCompile(`(?i)\bretry[- ]after(?:[[:blank:]]*:[[:blank:]]*|[[:blank:]]+)([0-9]+)\b`)
+)
+
+// IsRateLimited reports whether err looks like a transient remote rate-limit / throttling error.
+func IsRateLimited(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := strings.ToLower(err.Error())
+	for _, k := range []string{"http response code 429", "status code 429", "error 429", "429 too many requests", "too many requests",
+		"ratelimitexceeded", "rate limit exceeded", "rate_limit_exceeded", "slowdown", "http response code 503", "serviceunavailable"} {
+		if strings.Contains(m, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// NextBackoff returns the delay to wait before the next attempt. base is the configured backoff and
+// cur is the current retry delay before jitter. Rate-limit errors impose a
+// minimum cooldown; Retry-After can raise the minimum up to the backoff cap.
+func NextBackoff(base, cur time.Duration, err error) time.Duration {
+	limit := max(MaxBackoff, base)
+	floor := time.Duration(0)
+	if base > MaxBackoff {
+		floor = base
+	}
+	if IsRateLimited(err) {
+		floor = max(floor, RateLimitMinBackoff)
+	}
+	delay := min(max(cur, floor), limit)
+	if err != nil {
+		for _, match := range retryAfter.FindAllStringSubmatch(err.Error(), -1) {
+			seconds, err := strconv.ParseUint(match[1], 10, 64)
+			if err != nil || seconds > uint64(MaxBackoff/time.Second) {
+				floor = max(floor, MaxBackoff)
+				break
+			}
+			floor = max(floor, time.Duration(seconds)*time.Second)
+		}
+	}
+	jittered := float64(delay) * (1 + backoffJitter())
+	if jittered >= float64(limit) {
+		return limit
+	}
+	if jittered <= float64(floor) {
+		return floor
+	}
+	return time.Duration(jittered)
+}
+
 // retry runs fn with exponential backoff (not for streaming uploads).
 func (c *Client) retry(ctx context.Context, fn func() error) error {
 	var err error
@@ -136,6 +199,7 @@ func (c *Client) retry(ctx context.Context, fn func() error) error {
 			return err
 		}
 		if i < c.Retries {
+			d = NextBackoff(c.Backoff, d, err)
 			select {
 			case <-time.After(d):
 			case <-ctx.Done():

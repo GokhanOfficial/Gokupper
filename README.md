@@ -182,12 +182,17 @@ detected on the next run and cleaned up without touching finished sets.
 ### `discover`
 
 ```
-gokupper discover [--json] [--no-probe]
+gokupper discover [--json] [--no-probe] [--suggest-excludes]
 ```
 
 Prints what would be protected and why anything is skipped. `--no-probe` skips
 database connections (config-only classification). `--json` is meant for
 scripting.
+
+`--suggest-excludes` prints optional patterns to review for generated files,
+including caches, temporary directories, logs and socket files. With `--json`,
+the suggestions appear in `exclude_suggestions`. To adopt a suggestion, add
+the corresponding literal name or exact path to your existing `exclude` config.
 
 ### `restore`
 
@@ -441,8 +446,14 @@ latest complete set and anything Gokupper does not recognise are never deleted.
 | --- | ------- | ------- |
 | `archive_seconds` | `21600` | Per-archive limit |
 | `retries` | `2` | rclone retry attempts |
-| `backoff_seconds` | `5` | Base backoff between retries |
+| `backoff_seconds` | `5` | Base delay between retries |
 | `sqlite_busy_seconds` | `300` | How long a locked SQLite database is retried before `sqlite.locked_fallback` decides |
+
+Retry delays grow exponentially with up to 20% jitter. Rate-limit errors
+pause new archive uploads for at least 30 seconds. A numeric `Retry-After`
+can extend the delay up to five minutes. A configured base above five minutes
+takes precedence. If an archive exhausts its retries with a rate-limit error,
+it gets one extra attempt after the other independent archives finish.
 
 ### `restore`
 

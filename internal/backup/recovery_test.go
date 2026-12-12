@@ -235,7 +235,7 @@ esac`)
 		t.Fatal(err)
 	}
 	source := &model.Source{ID: "vol-fixture", Kind: model.KindVolume, Meta: map[string]string{"stop": "app"}}
-	result := r.backupSource(context.Background(), source, "sets/fixture")
+	result, _ := r.backupSource(context.Background(), source, "sets/fixture", false)
 	if result.Archive != nil || !strings.Contains(result.Error, "fixture stop failure") {
 		t.Fatalf("expected source to fail at quiescence, got %+v", result)
 	}

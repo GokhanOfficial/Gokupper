@@ -50,6 +50,7 @@ type Runner struct {
 	Inv     *discover.Inventory
 
 	mu        sync.Mutex
+	gate      rclone.Gate
 	quiesceMu sync.Mutex
 	results   map[string]*model.SourceResult
 	journal   runState
@@ -102,6 +103,7 @@ func (r *Runner) printf(f string, a ...any) {
 // Run executes a backup.
 func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 	start := time.Now().UTC()
+	r.gate = rclone.Gate{}
 	r.results = map[string]*model.SourceResult{}
 	r.journalOwned, r.markerWritten = false, false
 	diagnose := func(format string, args ...any) {
@@ -220,20 +222,38 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 		{model.KindSQLite},
 		{model.KindVolume, model.KindProject, model.KindBind, model.KindFiles},
 	}
+	var deferred, lateFiles []*model.Source
+	pendingParents := map[string]bool{}
 	for si, kinds := range stages {
 		if si == 3 {
 			r.applySQLiteExcludes(plan)
+			for _, s := range deferred {
+				if s.Kind == model.KindSQLite && s.Meta["parent"] != "" {
+					pendingParents[s.Meta["parent"]] = true
+				}
+			}
 		}
 		var jobs []*model.Source
 		for _, s := range plan {
 			if s.State == model.StateDetected && contains(kinds, s.Kind) {
-				jobs = append(jobs, s)
+				if pendingParents[s.ID] {
+					// The parent must know whether to include the SQLite files.
+					lateFiles = append(lateFiles, s)
+				} else {
+					jobs = append(jobs, s)
+				}
 			}
 		}
-		r.runStage(ctx, jobs, base)
+		deferred = append(deferred, r.runStage(ctx, jobs, base, false)...)
 		if ctx.Err() != nil {
 			break
 		}
+	}
+	r.runStage(ctx, deferred, base, true)
+	if len(lateFiles) > 0 && ctx.Err() == nil {
+		r.applySQLiteExcludes(deferred)
+		lateDeferred := r.runStage(ctx, lateFiles, base, false)
+		r.runStage(ctx, lateDeferred, base, true)
 	}
 	result, err := r.finalize(ctx, start, setID, base, plan, partial)
 	if err == nil && ctx.Err() == nil && len(r.journal.Stopped) == 0 {
@@ -278,15 +298,26 @@ func (r *Runner) warnRemoteCapacity(ctx context.Context) {
 	}
 }
 
-func (r *Runner) runStage(ctx context.Context, jobs []*model.Source, base string) {
+func (r *Runner) runStage(ctx context.Context, jobs []*model.Source, base string, finalAttempt bool) []*model.Source {
 	sem := make(chan struct{}, r.Cfg.MaxConcurrent)
 	var wg sync.WaitGroup
+	var deferred []*model.Source
 	for _, s := range jobs {
 		sem <- struct{}{}
 		wg.Add(1)
 		go func(s *model.Source) {
 			defer func() { <-sem; wg.Done() }()
-			res := r.backupSource(ctx, s, base)
+			res, rateLimited := r.backupSource(ctx, s, base, finalAttempt)
+			if rateLimited && !finalAttempt && ctx.Err() == nil {
+				r.Log.Printf("deferring rate-limited source %s (%s): %s", s.ID, s.Kind, res.Error)
+				r.mu.Lock()
+				deferred = append(deferred, s)
+				r.mu.Unlock()
+				return
+			}
+			if res.Error != "" {
+				r.Log.Printf("source %s (%s) FAILED [%s]: %s", s.ID, s.Kind, res.Code, res.Error)
+			}
 			r.mu.Lock()
 			r.results[s.ID] = res
 			if res.Error != "" {
@@ -299,15 +330,17 @@ func (r *Runner) runStage(ctx context.Context, jobs []*model.Source, base string
 		}(s)
 	}
 	wg.Wait()
+	return deferred
 }
 
-func (r *Runner) backupSource(ctx context.Context, s *model.Source, base string) *model.SourceResult {
-	res := &model.SourceResult{Source: *s}
+var archiveBackoff = rclone.NextBackoff
+
+func (r *Runner) backupSource(ctx context.Context, s *model.Source, base string, finalAttempt bool) (res *model.SourceResult, rateLimited bool) {
+	res = &model.SourceResult{Source: *s}
 	var sourceErr error
 	fail := func(err error) *model.SourceResult {
 		sourceErr = err
 		res.Error, res.Code = err.Error(), classify(err)
-		r.Log.Printf("source %s (%s) FAILED [%s]: %v", s.ID, s.Kind, res.Code, err)
 		return res
 	}
 	rel := base + "/" + archiveDir(s.Kind) + "/" + s.ID + ".tar.gz"
@@ -316,55 +349,76 @@ func (r *Runner) backupSource(ctx context.Context, s *model.Source, base string)
 		r.quiesceMu.Lock()
 		defer r.quiesceMu.Unlock()
 		if len(r.journal.Stopped) != 0 {
-			return fail(errors.New("an earlier container restart is still pending"))
+			return fail(errors.New("an earlier container restart is still pending")), false
+		}
+		if err := r.gate.Wait(ctx); err != nil {
+			return fail(err), false
 		}
 		cleanupCtx := context.WithoutCancel(ctx)
 		defer func() {
 			if err := r.restartStopped(cleanupCtx); err != nil {
 				fail(errors.Join(sourceErr, err))
+				rateLimited = false
 			}
 		}()
 		if err := r.stopContainers(ctx, strings.Split(stop, ",")); err != nil {
-			return fail(err)
+			return fail(err), false
 		}
 	}
 	var lastErr error
-	backoff := time.Duration(r.Cfg.Timeouts.BackoffSeconds) * time.Second
-	for attempt := 0; attempt <= r.Cfg.Timeouts.Retries; attempt++ {
-		if attempt > 0 {
-			r.Log.Printf("retry %d for %s after error: %v", attempt, s.ID, lastErr)
+	baseBackoff := time.Duration(r.Cfg.Timeouts.BackoffSeconds) * time.Second
+	backoff := baseBackoff
+	retries := r.Cfg.Timeouts.Retries
+	if finalAttempt {
+		retries = 0
+	}
+	for attempt := 0; attempt <= retries; attempt++ {
+		if err := r.gate.Wait(ctx); err != nil {
+			return fail(err), false
+		}
+		if finalAttempt || attempt > 0 {
+			if finalAttempt {
+				r.Log.Printf("retrying deferred source %s", s.ID)
+			} else {
+				r.Log.Printf("retry %d for %s after error: %v", attempt, s.ID, lastErr)
+			}
 			r.mu.Lock()
 			r.Status.AddRetry()
 			r.mu.Unlock()
-			select {
-			case <-time.After(backoff):
-			case <-ctx.Done():
-			}
-			backoff *= 2
-		}
-		if ctx.Err() != nil {
-			lastErr = ctx.Err()
-			break
 		}
 		rec, err := r.attempt(ctx, s, base, rel)
 		if err == nil {
 			res.Archive = rec
 			res.Source = *s
 			r.Log.Printf("source %s (%s) archived: %d bytes", s.ID, s.Kind, rec.Size)
-			return res
+			return res, false
 		}
 		lastErr = err
+		// SQLite already spent its busy timeout inside the attempt.
+		stopRetrying := errors.Is(err, ErrLocalDisk) || errors.Is(err, ErrDatabaseLocked)
+		rateLimited = !stopRetrying && rclone.IsRateLimited(err)
+		if !stopRetrying && (rateLimited || attempt < retries) {
+			backoff = archiveBackoff(baseBackoff, backoff, err)
+		}
+		if rateLimited {
+			r.gate.Trip(backoff)
+		}
 		_ = r.RC.DeleteFile(context.WithoutCancel(ctx), rel) // never leave a partial remote object
-		if errors.Is(err, ErrLocalDisk) {
+		if stopRetrying {
 			break
 		}
-		if errors.Is(err, ErrDatabaseLocked) {
-			// The busy timeout was already spent inside the attempt: retrying would multiply it
-			// by the retry count without any chance of success (Live Forensics #1/#2).
-			break
+		if !rateLimited && attempt < retries {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return fail(ctx.Err()), false
+			}
 		}
+		backoff *= 2
 	}
-	return fail(lastErr)
+	return fail(lastErr), rateLimited
 }
 
 func isDBKind(k string) bool {
@@ -384,6 +438,9 @@ func (r *Runner) attempt(ctx context.Context, s *model.Source, base, rel string)
 		return nil, err
 	}
 	defer p.cleanup()
+	if err := r.gate.Wait(actx); err != nil {
+		return nil, err
+	}
 	res, err := stream.Upload(actx, r.RC, rel, r.Cfg.Compression, p.prod)
 	if err != nil {
 		return nil, err

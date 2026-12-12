@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"gokupper/internal/rclone"
@@ -76,8 +77,15 @@ func Upload(ctx context.Context, rc *rclone.Client, rel string, level int, p Pro
 	}
 	werr := cmd.Wait()
 	switch {
+	case perr != nil && werr != nil && isBrokenPipe(perr):
+		// The producer only died because rclone closed the pipe: the rclone failure is the root cause
+		// (e.g. HTTP 429), and it must be what callers classify and back off on.
+		return Result{Warnings: warns}, fmt.Errorf("rclone rcat failed: %v: %s (producer: %v)", werr, strings.TrimSpace(errb.String()), perr)
 	case perr != nil:
 		return Result{Warnings: warns}, perr
+	case gerr != nil && werr != nil && isBrokenPipe(gerr):
+		// With small archives, gzip may first write to rclone when it closes.
+		return Result{Warnings: warns}, fmt.Errorf("rclone rcat failed: %v: %s (gzip: %v)", werr, strings.TrimSpace(errb.String()), gerr)
 	case gerr != nil:
 		return Result{Warnings: warns}, gerr
 	case werr != nil:
@@ -87,6 +95,10 @@ func Upload(ctx context.Context, rc *rclone.Client, rel string, level int, p Pro
 		Size: comp.n.Load(), RawSize: raw.n.Load(), SHA256: hex.EncodeToString(h.Sum(nil)),
 		Duration: time.Since(start), Warnings: warns,
 	}, nil
+}
+
+func isBrokenPipe(err error) bool {
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, io.ErrClosedPipe) || strings.Contains(err.Error(), "broken pipe")
 }
 
 // ---- GNU tar producer ----

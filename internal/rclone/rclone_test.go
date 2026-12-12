@@ -2,10 +2,12 @@ package rclone
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeScript records its argv and answers each subcommand with canned output.
@@ -325,4 +327,85 @@ func TestVersionParsesFirstLine(t *testing.T) {
 	if !strings.HasPrefix(v, "rclone v9.9.9-fake") {
 		t.Fatalf("version = %q", v)
 	}
+}
+
+func TestIsRateLimited(t *testing.T) {
+	for _, m := range []string{
+		"rclone rcat failed: exit status 1: googleapi: got HTTP response code 429 with body: rateLimitExceeded",
+		"googleapi: Error 403: User rate limit exceeded, userRateLimitExceeded",
+		"429 Too Many Requests",
+	} {
+		if !IsRateLimited(errors.New(m)) {
+			t.Errorf("not detected as rate limited: %s", m)
+		}
+	}
+	for _, m := range []string{"permission denied", "directory not found", "exit status 1: no space left on device"} {
+		if IsRateLimited(errors.New(m)) {
+			t.Errorf("false positive: %s", m)
+		}
+	}
+	if IsRateLimited(nil) {
+		t.Error("nil is not rate limited")
+	}
+}
+
+func TestNextBackoff(t *testing.T) {
+	setTestBackoffJitter(t, 0)
+	rl := errors.New("googleapi: got HTTP response code 429")
+	other := errors.New("boom")
+	if got := NextBackoff(5*time.Second, 5*time.Second, other); got != 5*time.Second {
+		t.Errorf("plain error must keep base backoff, got %v", got)
+	}
+	d := NextBackoff(5*time.Second, 5*time.Second, rl)
+	if d != 30*time.Second {
+		t.Errorf("first 429 backoff = %v, want 30s", d)
+	}
+	d = NextBackoff(5*time.Second, d*2, rl)
+	if d != 60*time.Second {
+		t.Errorf("second 429 backoff = %v, want 60s", d)
+	}
+	if got := NextBackoff(10*time.Minute, 10*time.Minute, rl); got != 10*time.Minute {
+		t.Errorf("configured base above cap must be respected, got %v", got)
+	}
+	if got := NextBackoff(5*time.Second, 4*time.Minute*2, rl); got != 5*time.Minute {
+		t.Errorf("cap = %v, want 5m", got)
+	}
+}
+
+func TestNextBackoffHonorsRetryAfter(t *testing.T) {
+	setTestBackoffJitter(t, -0.2)
+	for _, tc := range []struct {
+		message string
+		want    time.Duration
+	}{
+		{"429 Too Many Requests: Retry-After: 80", 80 * time.Second},
+		{"429 Too Many Requests; retry after 90 seconds", 90 * time.Second},
+		{"429 Too Many Requests\nRetry-After: 999999999999999999999", 5 * time.Minute},
+	} {
+		if got := NextBackoff(time.Second, time.Second, errors.New(tc.message)); got != tc.want {
+			t.Errorf("%q: got %v, want %v", tc.message, got, tc.want)
+		}
+	}
+}
+
+func TestNextBackoffJitter(t *testing.T) {
+	for _, tc := range []struct {
+		jitter float64
+		want   time.Duration
+	}{
+		{-0.2, 8 * time.Second},
+		{0.2, 12 * time.Second},
+	} {
+		setTestBackoffJitter(t, tc.jitter)
+		if got := NextBackoff(10*time.Second, 10*time.Second, errors.New("temporary error")); got != tc.want {
+			t.Errorf("jitter %v: got %v, want %v", tc.jitter, got, tc.want)
+		}
+	}
+}
+
+func setTestBackoffJitter(t *testing.T, jitter float64) {
+	t.Helper()
+	original := backoffJitter
+	backoffJitter = func() float64 { return jitter }
+	t.Cleanup(func() { backoffJitter = original })
 }

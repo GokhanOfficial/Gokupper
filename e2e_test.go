@@ -520,3 +520,32 @@ func TestDryRunWritesNothing(t *testing.T) {
 		t.Fatal("dry run wrote to remote")
 	}
 }
+
+func TestDiscoverOffersOptionalExcludeSuggestions(t *testing.T) {
+	w := newWorld(t)
+	plain, err := w.run("discover", "--json")
+	if err != nil {
+		t.Fatal(plain)
+	}
+	withSuggestions, err := w.run("discover", "--json", "--suggest-excludes")
+	if err != nil {
+		t.Fatal(withSuggestions)
+	}
+	read := func(out string) map[string]json.RawMessage {
+		t.Helper()
+		var result map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(out), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	before, after := read(plain), read(withSuggestions)
+	if before["exclude_suggestions"] != nil || !bytes.Equal(before["sources"], after["sources"]) {
+		t.Fatal("suggestions must be opt-in and leave source exclusions alone")
+	}
+	for _, pattern := range []string{"cache", "tmp", "logs", "*.sock", "node_modules/.cache"} {
+		if !bytes.Contains(after["exclude_suggestions"], []byte(pattern)) {
+			t.Errorf("missing suggestion %q in %s", pattern, after["exclude_suggestions"])
+		}
+	}
+}

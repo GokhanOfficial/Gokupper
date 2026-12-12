@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-12
+
+Resilience release for remote rate limiting. No configuration changes are required.
+
+### Fixed
+- When `rclone rcat` fails mid-stream (for example HTTP 429), the producer's
+  `broken pipe` no longer hides the real cause; the rclone error is reported,
+  classified as `STORAGE_UNAVAILABLE` and drives the backoff.
+
+### Changed
+- Rate-limit errors (HTTP 429, `rateLimitExceeded`, 503, ...) now back off
+  exponentially from 30s up to 5 minutes with up to 20% jitter, and honor a
+  numeric `Retry-After`.
+- Parallel uploads share a cooldown gate so one 429 pauses new uploads.
+- An archive that exhausts its retries on a rate-limit error gets one extra
+  attempt after the other independent archives finish.
+
+### Added
+- `gokupper discover --suggest-excludes` prints optional exclusions for
+  disposable data (caches, temp dirs, logs, sockets).
+
 ## [1.1.1] - 2026-12-05
 
 Security and correctness patch release. No configuration changes are required.
@@ -184,7 +205,8 @@ remote and can rebuild it from scratch.
 - systemd `gokupper.service` / `gokupper.timer` and `apply-config` to sync
   `schedule.on_calendar` into a timer drop-in.
 
-[Unreleased]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.2...HEAD
+[1.1.2]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/GokhanOfficial/Gokupper/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/GokhanOfficial/Gokupper/compare/v1.0.0...v1.0.1

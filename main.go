@@ -44,7 +44,8 @@ Usage: gokupper <command> [options]
 Commands:
   backup [--dry-run] [--source ID] [--ignore-journal]
                                      create a full backup set (a single --source never updates latest.json)
-  discover [--json] [--no-probe]     show what would be protected, without backing up
+  discover [--json] [--no-probe] [--suggest-excludes]
+                                     show what would be protected, without backing up
   restore [options]                  disaster recovery from the latest complete set
       --latest --set ID --source ID --dry-run --resume --remote R --path P --yes
       --install-deps --files-only --overwrite --root DIR --rclone-config FILE
@@ -208,6 +209,7 @@ func cmdDiscover(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("discover", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "machine readable output")
 	noProbe := fs.Bool("no-probe", false, "do not connect to databases")
+	suggestExcludes := fs.Bool("suggest-excludes", false, "show optional exclusions for generated files")
 	_ = fs.Parse(args)
 	// LoadReadOnly: `discover` is a read-only command and must not chmod config.json.
 	cfg, _, err := config.LoadReadOnly(config.Path())
@@ -219,8 +221,16 @@ func cmdDiscover(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	suggestions := []string{
+		"cache, .cache, tmp: consider exclude.dirnames if these names always contain disposable data",
+		"log, logs, node_modules/.cache: consider exact project-relative paths in exclude.projects",
+		"*.sock: add exact socket paths to exclude.paths",
+	}
 	if *asJSON {
 		out := map[string]any{"time": inv.Time, "docker_version": inv.DockerVersion, "sources": inv.Sources, "dependencies": inv.Deps, "notes": inv.Notes}
+		if *suggestExcludes {
+			out["exclude_suggestions"] = suggestions
+		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(out)
@@ -245,6 +255,12 @@ func cmdDiscover(ctx context.Context, args []string) error {
 	}
 	for _, n := range inv.Notes {
 		fmt.Println("note:", n)
+	}
+	if *suggestExcludes {
+		fmt.Println("\nOptional exclusions for disposable data")
+		for _, suggestion := range suggestions {
+			fmt.Printf("  %s\n", suggestion)
+		}
 	}
 	return nil
 }
