@@ -6,7 +6,7 @@ Pure Go 1.22 stdlib with **zero third-party Go modules** (`CGO_ENABLED=0`, `-tri
 ## Module Map
 - `main.go` — CLI dispatch (`backup`, `discover`, `restore`, `list`, `status`, `verify`, `retention`, `doctor`, `apply-config`, `update`, `version`) and exit codes (`0` ok, `1` fatal, `2` usage, `3` incomplete backup or update available).
 - `internal/backup` — preflight, concurrent streaming job runner (`r.mu` guards source state), interrupted-run `state/run.json` recovery, reporting.
-- `internal/restore` — phased DR (files → images → volumes → DBs → apps), `safetar.ValidateArchive`, `--root` Compose rebase, multi-distro `--install-deps`.
+- `internal/restore` — phased DR (files → images → volumes → DBs → apps), `safetar.ValidateArchive`, `--root` (files only), multi-distro `--install-deps`.
 - `internal/repo` — remote layout (`sets/`, `partial/`, `.gokupper-set`, two-phase commit, `latest.json` hint), verification, GFS + partial/incomplete retention.
 - `internal/discover` & `internal/dbs` — Docker/bind/SQLite (`O_NOFOLLOW`) discovery; PostgreSQL, MySQL/MariaDB, MongoDB, Redis/Valkey adapters.
 - `internal/stream`, `internal/rclone`, `internal/dockerx` — tar/cmd streaming pipelines, rclone client (`extra_flags` propagated to all calls), Docker CLI wrapper.
@@ -14,7 +14,7 @@ Pure Go 1.22 stdlib with **zero third-party Go modules** (`CGO_ENABLED=0`, `-tri
 
 ## Host, Build & Release Rules
 - **No local builds or tests on constrained live hosts (8 GB RAM):** never run `go build`, `go test`, `make build/vet/test/test-race/dist`, or `GOKUPPER_DOCKER_TESTS=1` on a live production server.
-- **CI-only build & release:** `.github/workflows/build.yml` runs the privacy gate, `make vet test-race`, `arm64` cross-check, deterministic `.tar.gz` + `SHA256SUMS` packaging, and idempotent GitHub Releases on `vX.Y.Z` tags.
+- **CI-only build & release:** `.github/workflows/build.yml` runs the privacy gate, `make vet test-race`, `arm64` cross-check, deterministic `.tar.gz` + `SHA256SUMS` packaging, the `docker-dr` job (`make test-docker`, real databases), and idempotent GitHub Releases on `vX.Y.Z` tags that need both jobs.
 - **Live deployment:** static CLI + systemd timers under `/opt/gokupper` (not Docker Compose / GHCR). Upgrade hosts from GitHub Releases via `gokupper update --yes` or `install.sh`.
 
 ## Architectural & Safety Invariants
@@ -25,6 +25,9 @@ Pure Go 1.22 stdlib with **zero third-party Go modules** (`CGO_ENABLED=0`, `-tri
 - **Config & read-only hygiene:** `config.Load` enforces `0600`, rejects unknown keys, and `Save` writes atomically. Read-only commands (`list`, `status`, `doctor`, `verify --quick`, `--dry-run`, `update --check`) must use `config.LoadReadOnly` and never chmod `config.json` or create `state/`/`logs/`/`tmp/`.
 - **Concurrency & locking:** `backup` and `update` coordinate on `state/gokupper.lock`; `max_concurrent` is clamped to `16`.
 - **Restore containment:** `safetar.ValidateArchive` rejects traversal, absolute paths, devices, FIFOs, setuid, non-dir setgid, and `SCHILY.xattr.security.*` (keep `--xattrs-exclude=security.*` on both tar capture and extract). `restoreSQLite` validates paths and masks modes to `0o0777`. Interrupted extraction/DB/SQLite restore blocks `--resume` until `--overwrite`.
+- **Live targets:** `--root != /` requires `--files-only`. Without `--overwrite`, `checkDatabaseTargets` must pass (`Adapter.Occupied`, errors count as occupied) before the first DB import; new adapters implement `Occupied`.
+- **Nested mounts:** `internal/discover/mounts.go` turns every filesystem below a source that no other source archives into a `requires_configuration` source; never downgrade it to a note.
+- **`status.json` writes:** go through `status.Tracker` (`state/status.lock`, fresh re-read); `Save` must not write fields owned by `verify`/`restore`.
 - **Self-updater security:** enforce HTTPS + allowlisted redirects, host-scoped `GITHUB_TOKEN`, mandatory `SHA256SUMS`, `<new> version` self-check, and `.prev` rollback. `GOKUPPER_UPDATE_API_BASE` must remain restricted to loopback hosts (`127.0.0.1`, `::1`, `localhost`).
 - **SQLite locking:** the 10s busy cap applies only to WAL databases (rollback-journal DBs keep `timeouts.sqlite_busy_seconds`); `locked_fallback: "copy"` is permitted only when `-wal` and `-journal` are absent or empty.
 - **DB adapter gotchas:** pass DB credentials via env/`password_file` and register literals with `Logger.AddSecret` (never CLI flags/logs). Preserve PostgreSQL `RestoreGlobals` skipping superuser password alters, MySQL `--raw` grants dumps, MongoDB `%20` password encoding, and Redis stale AOF cleanup before RDB restore.

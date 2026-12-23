@@ -448,35 +448,25 @@ func TestReportVerificationDistinguishesFailureKinds(t *testing.T) {
 	}
 }
 
-func TestNestedMountsAreReported(t *testing.T) {
-	dir := t.TempDir()
-	info := filepath.Join(dir, "mountinfo")
-	root := filepath.Join(dir, "project")
-	lines := strings.Join([]string{
-		"36 35 0:32 / " + root + " rw,relatime - ext4 /dev/sda1 rw",
-		"37 36 0:33 / " + root + "/secret rw,relatime - tmpfs tmpfs rw",
-		"38 36 0:34 / " + root + "/practice\\040copy rw,relatime - tmpfs tmpfs rw",
-		"39 36 0:35 / " + root + "/skipme rw,relatime - tmpfs tmpfs rw",
-		"40 35 0:36 / /proc rw - proc proc rw",
-	}, "\n")
-	if err := os.WriteFile(info, []byte(lines), 0o600); err != nil {
-		t.Fatal(err)
+// Discovery reports nested mounts; one that appears afterwards must fail the archive instead of
+// being left out of it. The host's own mounts below / serve as the example.
+func TestMountAfterDiscoveryFailsTheSource(t *testing.T) {
+	r := newRunnerIn(t, t.TempDir())
+	s := &model.Source{ID: "proj-root", Kind: model.KindProject, Path: "/"}
+	mounts, err := discover.NestedMounts(s, r.Cfg)
+	if err != nil || len(mounts) == 0 {
+		t.Skipf("no filesystem is mounted below / on this host: %v", err)
 	}
-	old := mountInfoPath
-	mountInfoPath = info
-	defer func() { mountInfoPath = old }()
-
-	got := nestedMounts(root, []string{filepath.Join(root, "skipme")})
-	want := []string{filepath.Join(root, "secret"), filepath.Join(root, "practice copy")}
-	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
-		t.Fatalf("nestedMounts = %v, want %v", got, want)
+	r.Inv = &discover.Inventory{NestedMounts: map[string]bool{}}
+	for _, mp := range mounts {
+		r.Inv.NestedMounts[mp] = true
 	}
-	s := &model.Source{ID: "vol-x", Kind: model.KindVolume, Path: root}
-	r := newRunnerIn(t, filepath.Join(dir, "home"))
-	r.Cfg.Discovery.Docker = false
-	r.noteNestedMounts(s)
-	if len(s.Notes) != 1 || !strings.Contains(s.Notes[0], "one-file-system") || !strings.Contains(s.Notes[0], "secret") {
-		t.Fatalf("nested mounts were not noted: %v", s.Notes)
+	if err := r.checkNestedMounts(s); err != nil {
+		t.Fatalf("known mounts: %v", err)
+	}
+	delete(r.Inv.NestedMounts, mounts[0])
+	if _, err := r.prepare(context.Background(), s); err == nil || !strings.Contains(err.Error(), mounts[0]) {
+		t.Fatalf("new mount %s: err = %v", mounts[0], err)
 	}
 }
 

@@ -6,13 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 
 	"gokupper/internal/sysutil"
 )
 
-const SchemaVersion = 1
+// SchemaVersion 2 split last_verify_at from last_restore_test_at, which `verify` used to write.
+const SchemaVersion = 2
 
 // Anonymous error codes (never raw messages).
 const (
@@ -27,12 +29,13 @@ const (
 	ErrRestoreFailed       = "RESTORE_FAILED"
 	ErrInterruptedPrevious = "PREVIOUS_RUN_INTERRUPTED"
 	ErrDatabaseLocked      = "DATABASE_LOCKED"
+	ErrRetentionFailed     = "RETENTION_FAILED"
 	ErrUnknown             = "UNKNOWN"
 )
 
 var validCodes = map[string]bool{ErrStorageUnavailable: true, ErrAuthFailed: true, ErrBackupFailed: true, ErrUnsupportedSource: true,
 	ErrVerificationFailed: true, ErrConfigRequired: true, ErrDiskSpace: true, ErrRemoteFull: true, ErrRestoreFailed: true,
-	ErrInterruptedPrevious: true, ErrDatabaseLocked: true, ErrUnknown: true}
+	ErrInterruptedPrevious: true, ErrDatabaseLocked: true, ErrRetentionFailed: true, ErrUnknown: true}
 
 type General struct {
 	GokupperVersion       string         `json:"gokupper_version"`
@@ -47,8 +50,11 @@ type General struct {
 	LastRunDurationSec    *float64       `json:"last_run_duration_seconds"`
 	LastResult            *string        `json:"last_result"` // success | incomplete | failed | running
 	LastSuccessAgeSeconds *int64         `json:"last_success_age_seconds"`
-	LastRestoreAt         *time.Time     `json:"last_restore_at"`
-	LastRestoreTestAt     *time.Time     `json:"last_restore_test_at"`
+	RetentionOK           *bool          `json:"retention_ok"`         // last retention run; null until one happened
+	LastVerifyAt          *time.Time     `json:"last_verify_at"`       // last successful full `verify`
+	LastRestoreAt         *time.Time     `json:"last_restore_at"`      // last finished restore, whatever its result
+	LastRestoreResult     *string        `json:"last_restore_result"`  // success | failed
+	LastRestoreTestAt     *time.Time     `json:"last_restore_test_at"` // last successful restore --root of a whole set
 	ErrorCount            int            `json:"error_count"`
 	RetryCount            int            `json:"retry_count"`
 	ErrorCodes            map[string]int `json:"error_codes"`
@@ -147,19 +153,67 @@ type Tracker struct {
 // Load reads the existing file (history survives across runs) or starts fresh.
 func Load(path, version string, history int) *Tracker {
 	t := &Tracker{Path: path, Version: version, History: history}
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &t.S)
-	}
-	if t.S.General.ErrorCodes == nil {
-		t.S.General.ErrorCodes = map[string]int{}
-	}
+	t.S, _ = read(path)
 	if history < 1 {
 		t.History = 20
 	}
 	return t
 }
 
+// read parses the file; ok is false when there is none (or it is unreadable) and s is empty.
+func read(path string) (s Status, ok bool) {
+	if b, err := os.ReadFile(path); err == nil {
+		ok = json.Unmarshal(b, &s) == nil
+	}
+	g := &s.General
+	if g.ErrorCodes == nil {
+		g.ErrorCodes = map[string]int{}
+	}
+	if g.SchemaVersion < 2 && g.LastRestoreTestAt != nil {
+		g.LastVerifyAt, g.LastRestoreTestAt = g.LastRestoreTestAt, nil
+	}
+	return s, ok
+}
+
+// lockTimeout bounds the wait for another process that is writing status.json, which only
+// takes milliseconds.
+const lockTimeout = 10 * time.Second
+
+// lock serializes read-modify-write cycles on status.json. gokupper.lock cannot do that: a
+// backup holds it for hours, and `verify` may finish in the meantime.
+func (t *Tracker) lock() (*sysutil.Lock, error) {
+	return sysutil.AcquireLockWait(filepath.Join(filepath.Dir(t.Path), "state", "status.lock"), lockTimeout)
+}
+
+// Save writes the state of a backup run. Fields that other commands own are taken from the
+// file, because they may have changed since this tracker was loaded.
 func (t *Tracker) Save() error {
+	l, err := t.lock()
+	if err != nil {
+		return err
+	}
+	defer l.Release()
+	if disk, ok := read(t.Path); ok {
+		g, d := &t.S.General, disk.General
+		g.LastVerifyAt = d.LastVerifyAt
+		g.LastRestoreAt, g.LastRestoreResult, g.LastRestoreTestAt = d.LastRestoreAt, d.LastRestoreResult, d.LastRestoreTestAt
+	}
+	return t.write()
+}
+
+// update applies fn to the current file contents, not to what was loaded at startup.
+func (t *Tracker) update(fn func(*General)) error {
+	l, err := t.lock()
+	if err != nil {
+		return err
+	}
+	defer l.Release()
+	t.S, _ = read(t.Path)
+	fn(&t.S.General)
+	return t.write()
+}
+
+func (t *Tracker) write() error {
 	t.S.General.GokupperVersion = t.Version
 	t.S.General.SchemaVersion = SchemaVersion
 	t.S.General.UpdatedAt = time.Now().UTC()
@@ -243,15 +297,43 @@ func (t *Tracker) FinishBackup(in RunInput) error {
 	return t.Save()
 }
 
-// SetRestore / SetVerify record restore related timestamps.
-func (t *Tracker) SetRestore(now time.Time) error {
-	t.S.General.LastRestoreAt = &now
-	return t.Save()
+// SetRestore records a finished restore. rehearsal marks the files of a whole set restored
+// under --root.
+func (t *Tracker) SetRestore(now time.Time, ok, rehearsal bool) error {
+	return t.update(func(g *General) {
+		res := "failed"
+		if ok {
+			res = "success"
+		}
+		g.LastRestoreAt, g.LastRestoreResult = &now, &res
+		if ok && rehearsal {
+			g.LastRestoreTestAt = &now
+		}
+	})
 }
 
-func (t *Tracker) SetRestoreTest(now time.Time) error {
-	t.S.General.LastRestoreTestAt = &now
-	return t.Save()
+// SetVerify records a successful full verification.
+func (t *Tracker) SetVerify(now time.Time) error {
+	return t.update(func(g *General) { g.LastVerifyAt = &now })
+}
+
+// RecordRetention notes the outcome of a retention run. The caller saves.
+func (t *Tracker) RecordRetention(ok bool) {
+	g := &t.S.General
+	g.RetentionOK = &ok
+	if !ok {
+		t.AddError(ErrRetentionFailed)
+	}
+}
+
+// SetRetention is RecordRetention for the standalone command. The error counters otherwise
+// describe the last backup run, so a code from an earlier attempt is replaced, not added to.
+func (t *Tracker) SetRetention(ok bool) error {
+	return t.update(func(g *General) {
+		g.ErrorCount -= g.ErrorCodes[ErrRetentionFailed]
+		delete(g.ErrorCodes, ErrRetentionFailed)
+		t.RecordRetention(ok)
+	})
 }
 
 // SortedCodes is a helper for human output.

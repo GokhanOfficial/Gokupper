@@ -32,6 +32,7 @@ if [ "${1:-}" = run ]; then
         echo 'fake docker: run failed' >&2
         exit 1
     fi
+    printf '%s' "${TEST_OCCUPIED:-}"
     exit 0
 fi
 if [ "$1" != "exec" ]; then
@@ -77,6 +78,7 @@ sh)
         ;;
     *)
         case "${GOKUPPER_JS:-}" in
+        *getCollectionNames*) printf '%s\n' "${TEST_OCCUPIED:-0}" ;;
         *listDatabases*) printf 'app\ngoogle_test\nadmin\nlocal\n' ;;
         *hello*) printf '||7.0.5\n' ;;
         *)
@@ -106,6 +108,7 @@ psql)
         ;;
     "SHOW server_version") printf '16.2\n' ;;
     *pg_catalog.pg_database*) printf 'app|postgres\ngoogle_test|postgres\n' ;;
+    *pg_largeobject_metadata*) printf '%s\n' "${TEST_OCCUPIED:-0}" ;;
     *)
         echo "fake psql: unsupported statement: $sql" >&2
         exit 1
@@ -143,6 +146,7 @@ mysql|mariadb)
         ;;
     "SELECT VERSION()") printf '8.0.36\n' ;;
     "SHOW DATABASES") printf 'app\ninformation_schema\nmysql\nperformance_schema\nsys\n' ;;
+    *information_schema.routines*) printf '%s\n' "${TEST_OCCUPIED:-0}" ;;
     *information_schema.tables*) ;;
     *mysql.user*) printf 'appuser\t%%\n' ;;
     "SHOW CREATE USER"*)
@@ -966,4 +970,56 @@ func TestRedisRestoreRemovesStaleAOF(t *testing.T) {
 			t.Fatal("restoring into a running redis must be refused")
 		}
 	})
+}
+
+// Occupied decides whether a restore may drop what is on the target, so "unknown" must surface
+// as an error instead of looking like an empty database.
+func TestOccupied(t *testing.T) {
+	t.Setenv("TEST_TOOLS", "psql pg_dump pg_restore pg_dumpall mysql mysqldump mongosh mongodump mongorestore redis-cli")
+	t.Setenv("TEST_PG_PASSWORD", "pg-fixture-secret")
+	t.Setenv("TEST_MYSQL_PASSWORD", "my-fixture-secret")
+	for _, tc := range []struct {
+		kind    string
+		c       *dockerx.Container
+		db      string
+		full    string // what the server answers when it holds data
+		empty   string
+		unknown string
+	}{
+		{Postgres, pgFixtureContainer(), "app", "3", "0", "garbage"},
+		{MySQL, &dockerx.Container{Name: "app-my", Image: "mysql:8", Running: true, Env: map[string]string{"MYSQL_ROOT_PASSWORD": "my-fixture-secret"}}, "app", "3", "0", "garbage"},
+		{Mongo, &dockerx.Container{Name: "app-mongo", Image: "mongo:7", Running: true}, "app", "3", "0", "garbage"},
+		{Mongo, &dockerx.Container{Name: "app-mongo", Image: "mongo:7", Running: true}, "admin", "3", "0", "garbage"},
+		{Redis, &dockerx.Container{Name: "app-cache", Image: "redis:7"}, "dataset", "/data/dump.rdb", "", ""},
+	} {
+		t.Run(tc.kind+"/"+tc.db, func(t *testing.T) {
+			ctx := context.Background()
+			e := fixtureDocker(t, nil, nil)
+			a := AdapterFor(tc.kind)
+			in := &Instance{C: tc.c, Kind: tc.kind}
+			if err := a.Probe(ctx, e, in); err != nil {
+				t.Fatal(err)
+			}
+			db := DBInfo{Name: tc.db}
+			t.Setenv("TEST_OCCUPIED", tc.full)
+			if got, err := a.Occupied(ctx, e, in, db); err != nil || !strings.Contains(got, tc.full) {
+				t.Errorf("populated target: %q, %v", got, err)
+			}
+			t.Setenv("TEST_OCCUPIED", tc.empty)
+			if got, err := a.Occupied(ctx, e, in, db); err != nil || got != "" {
+				t.Errorf("empty target: %q, %v", got, err)
+			}
+			if tc.kind == Redis {
+				t.Setenv("TEST_DOCKER_RUN_FAIL", "1")
+			} else {
+				t.Setenv("TEST_OCCUPIED", tc.unknown)
+				if got, err := a.Occupied(ctx, e, in, DBInfo{Name: "not-on-this-server"}); err != nil || got != "" {
+					t.Errorf("missing database: %q, %v", got, err)
+				}
+			}
+			if got, err := a.Occupied(ctx, e, in, db); err == nil {
+				t.Errorf("a failed check was reported as %q", got)
+			}
+		})
+	}
 }

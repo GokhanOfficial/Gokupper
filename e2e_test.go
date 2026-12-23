@@ -347,7 +347,7 @@ func TestRestoreSelectedConfigAndSQLite(t *testing.T) {
 			t.Fatal(err)
 		}
 		root := filepath.Join(w.root, "config-root")
-		if out, err := w.run("restore", "--source", ids["config"], "--yes", "--root", root); err != nil {
+		if out, err := w.run("restore", "--source", ids["config"], "--files-only", "--yes", "--root", root); err != nil {
 			t.Fatal(out)
 		}
 		for _, p := range []string{active, active + ".restored"} {
@@ -478,7 +478,7 @@ esac
 					}
 				})
 			}
-			out, err := w.run("restore", "--yes", "--root", t.TempDir())
+			out, err := w.run("restore", "--yes")
 			if (err == nil) != (test.mode == "success") || !strings.Contains(out, test.message) {
 				t.Fatalf("unexpected restore result: %v\n%s", err, out)
 			}
@@ -547,5 +547,295 @@ func TestDiscoverOffersOptionalExcludeSuggestions(t *testing.T) {
 		if !bytes.Contains(after["exclude_suggestions"], []byte(pattern)) {
 			t.Errorf("missing suggestion %q in %s", pattern, after["exclude_suggestions"])
 		}
+	}
+}
+
+// configure edits config.json in place.
+func (w *world) configure(edit func(cfg map[string]any)) {
+	w.t.Helper()
+	p := filepath.Join(w.home, "config.json")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		w.t.Fatal(err)
+	}
+	edit(cfg)
+	if b, err = json.Marshal(cfg); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// general returns the "general" block of status.json.
+func (w *world) general() map[string]any {
+	w.t.Helper()
+	b, err := os.ReadFile(filepath.Join(w.home, "status.json"))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	var s struct{ General map[string]any }
+	if err := json.Unmarshal(b, &s); err != nil {
+		w.t.Fatal(err)
+	}
+	return s.General
+}
+
+// stubTool puts a script in front of PATH.
+func (w *world) stubTool(name, script string) {
+	w.t.Helper()
+	dir := filepath.Join(w.root, "stub-"+name)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil {
+		w.t.Fatal(err)
+	}
+	w.t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// The databases of the host a restore runs on are only replaced when the operator says so, and
+// a rehearsal never gets near them.
+func TestRestoreProtectsLiveDatabases(t *testing.T) {
+	w := newWorld(t)
+	dockerLog := filepath.Join(w.root, "docker-commands")
+	t.Setenv("GOKUPPER_TEST_DOCKER_LOG", dockerLog)
+	container := func(name, image string) string {
+		return fmt.Sprintf(`{"Id":"%s-id","Name":"/%s","State":{"Running":true},"Config":{"Image":"%s","Labels":{"com.docker.compose.project":"dbs","com.docker.compose.project.working_dir":"%s","com.docker.compose.service":"%s"}},"NetworkSettings":{"Ports":{}}}`, name, name, image, w.data, name)
+	}
+	pg, mongo := container("app-pg", "postgres:16"), container("app-mongo", "mongo:7")
+	pg = strings.Replace(pg, `"Labels"`, `"Env":["POSTGRES_PASSWORD=fixture"],"Cmd":["postgres"],"Labels"`, 1)
+	mongo = strings.Replace(mongo, `"Labels"`, `"Cmd":["mongod"],"Labels"`, 1)
+	w.stubTool("docker", `#!/bin/sh
+printf '%s\n' "$*" >> "$GOKUPPER_TEST_DOCKER_LOG"
+case "$1:$2" in
+version:*) echo 29.0 ;;
+ps:*) echo 'app-pg-id app-mongo-id' ;;
+inspect:app-pg-id) echo '[`+pg+`,`+mongo+`]' ;;
+inspect:app-pg) echo '[`+pg+`]' ;;
+inspect:app-mongo) echo '[`+mongo+`]' ;;
+inspect:-f) echo 'true|' ;;
+exec:*)
+	case "$*" in
+	*"command -v"*) echo /usr/bin/tool ;;
+	*pg_largeobject_metadata*) echo "$GOKUPPER_TEST_DB_OBJECTS" ;;
+	*pg_restore*|*mongorestore*|*" -q") cat > /dev/null ;;
+	*pg_dump*|*mongodump*) echo dump ;;
+	*"SHOW server_version"*) echo 16.2 ;;
+	*pg_get_userbyid*) echo 'app|postgres' ;;
+	*psql*) echo 1 ;;
+	*mongosh*)
+		case "$GOKUPPER_JS" in
+		*listDatabases*) echo shop ;;
+		*getCollectionNames*) echo "$GOKUPPER_TEST_DB_OBJECTS" ;;
+		*) echo '||7.0' ;;
+		esac ;;
+	esac ;;
+esac
+`)
+	w.configure(func(cfg map[string]any) {
+		cfg["discovery"].(map[string]any)["docker"] = true
+		cfg["discovery"].(map[string]any)["probe_databases"] = true
+		cfg["restore"] = map[string]any{"health_timeout_seconds": 1}
+	})
+	if out, err := w.run("backup"); err != nil {
+		t.Fatal(out)
+	}
+	imports := []string{"pg_restore ", "mongorestore ", " -q\n"} // " -q" replays the roles
+	restore := func(objects string, args ...string) (out, commands string, err error) {
+		t.Helper()
+		t.Setenv("GOKUPPER_TEST_DB_OBJECTS", objects)
+		if err := os.WriteFile(dockerLog, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err = w.run(append([]string{"restore", "--yes"}, args...)...)
+		b, rerr := os.ReadFile(dockerLog)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		var kept []string
+		for _, l := range strings.Split(string(b), "\n") {
+			if !strings.Contains(l, "command -v") {
+				kept = append(kept, l)
+			}
+		}
+		return out, strings.Join(kept, "\n") + "\n", err
+	}
+
+	drill := filepath.Join(w.root, "drill")
+	for _, extra := range [][]string{nil, {"--overwrite"}, {"--dry-run"}} {
+		out, commands, err := restore("0", append(extra, "--root", drill)...)
+		if err == nil || !strings.Contains(out, "--files-only") {
+			t.Fatalf("--root %v without --files-only: %v\n%s", extra, err, out)
+		}
+		if strings.TrimSpace(commands) != "" {
+			t.Fatalf("--root %v reached Docker:\n%s", extra, commands)
+		}
+	}
+	if _, err := os.Stat(drill); !os.IsNotExist(err) {
+		t.Fatalf("a refused rehearsal wrote files: %v", err)
+	}
+	if out, commands, err := restore("5", "--root", drill, "--files-only"); err != nil || strings.TrimSpace(commands) != "" {
+		t.Fatalf("rehearsal: %v\n%s\n%s", err, out, commands)
+	}
+	if g := w.general(); g["last_restore_test_at"] == nil || g["last_restore_result"] != "success" {
+		t.Fatalf("rehearsal not recorded: %v", g)
+	}
+
+	out, commands, err := restore("5")
+	if err == nil || !strings.Contains(out, "app-pg/app is not empty") || !strings.Contains(out, "app-mongo/shop is not empty") || !strings.Contains(out, "--overwrite") {
+		t.Fatalf("populated databases: %v\n%s", err, out)
+	}
+	for _, c := range imports {
+		if strings.Contains(commands, c) {
+			t.Fatalf("a refused restore ran %q:\n%s", c, commands)
+		}
+	}
+	if g := w.general(); g["last_restore_result"] != "failed" {
+		t.Fatalf("last_restore_result = %v", g["last_restore_result"])
+	}
+	for _, tc := range []struct {
+		objects string
+		args    []string
+	}{{"0", nil}, {"5", []string{"--overwrite"}}} {
+		out, commands, err := restore(tc.objects, tc.args...)
+		if err != nil {
+			t.Fatalf("%s objects, %v: %v\n%s", tc.objects, tc.args, err, out)
+		}
+		for _, c := range imports {
+			if !strings.Contains(commands, c) {
+				t.Fatalf("%s objects, %v: %q did not run:\n%s", tc.objects, tc.args, c, commands)
+			}
+		}
+	}
+}
+
+// A mount below a project is skipped by tar. The mounts here are real, made in a private user
+// and mount namespace.
+func TestNestedMountIsNotSilentlySkipped(t *testing.T) {
+	if out, err := exec.Command("unshare", "-Urm", "true").CombinedOutput(); err != nil {
+		t.Skipf("unprivileged user namespaces are not available: %s", out)
+	}
+	t.Parallel()
+	w := newWorld(t)
+	project := filepath.Join(w.data, "projects", "beta")
+	mp := filepath.Join(project, "disk")
+	if err := os.Mkdir(mp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (string, int) {
+		t.Helper()
+		sh := `mount -t tmpfs tmpfs "$0" && echo precious > "$0/file" && exec "$@"`
+		cmd := exec.Command("unshare", append([]string{"-Urm", "sh", "-c", sh, mp, bin}, args...)...)
+		cmd.Env = append(os.Environ(), "GOKUPPER_HOME="+w.home)
+		out, _ := cmd.CombinedOutput()
+		return string(out), cmd.ProcessState.ExitCode()
+	}
+	for _, args := range [][]string{{"doctor"}, {"discover"}, {"backup", "--dry-run"}} {
+		out, code := run(args...)
+		if code != 0 || !strings.Contains(out, "NESTED_MOUNT: "+mp+" ") {
+			t.Errorf("%v does not show the mount (exit %d):\n%s", args, code, out)
+		}
+	}
+	if out, code := run("backup"); code != 3 || !strings.Contains(out, "NESTED_MOUNT") || w.latest() != "" {
+		t.Fatalf("backup: exit %d, latest %q, want 3 and none\n%s", code, w.latest(), out)
+	}
+	codes, _ := w.general()["error_codes"].(map[string]any)
+	if codes["CONFIGURATION_REQUIRED"] != 1.0 {
+		t.Fatalf("error_codes = %v", codes)
+	}
+	var id string
+	for _, entry := range sourceIDs(t, w)["project"] {
+		if s, name, _ := strings.Cut(entry, "|"); name == "beta" {
+			id = s
+		}
+	}
+	if out, code := run("backup", "--source", id); code != 3 {
+		t.Fatalf("backup --source: exit %d, want 3\n%s", code, out)
+	}
+
+	w.configure(func(cfg map[string]any) { cfg["exclude"].(map[string]any)["paths"] = []string{mp} })
+	if out, code := run("backup"); code != 0 || w.latest() == "" {
+		t.Fatalf("excluded mount: exit %d\n%s", code, out)
+	}
+	w.configure(func(cfg map[string]any) {
+		cfg["exclude"].(map[string]any)["paths"] = []string{}
+		cfg["host_dirs"] = append(cfg["host_dirs"].([]any), map[string]any{"path": mp, "mode": "whole"})
+	})
+	if out, code := run("backup"); code != 0 {
+		t.Fatalf("mount in host_dirs: exit %d\n%s", code, out)
+	}
+	rd := filepath.Join(w.root, "restored")
+	if out, err := w.run("restore", "--files-only", "--yes", "--root", rd); err != nil {
+		t.Fatal(out)
+	}
+	if b, err := os.ReadFile(filepath.Join(rd, mp, "file")); err != nil || string(b) != "precious\n" {
+		t.Fatalf("the data on the mount was not restored: %q, %v", b, err)
+	}
+}
+
+func TestRetentionFailureIsVisibleInStatus(t *testing.T) {
+	w := newWorld(t)
+	w.configure(func(cfg map[string]any) {
+		cfg["retention"] = map[string]any{"daily": 1, "weekly": 0, "monthly": 0}
+	})
+	if out, err := w.run("backup"); err != nil {
+		t.Fatal(out)
+	}
+	if g := w.general(); g["retention_ok"] != true {
+		t.Fatalf("retention_ok = %v after a clean run", g["retention_ok"])
+	}
+	real, err := exec.LookPath("rclone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.stubTool("rclone", "#!/bin/sh\nif [ \"$1\" = purge ] && [ -n \"$GOKUPPER_TEST_PURGE_FAILS\" ]; then echo 'permission denied' >&2; exit 1; fi\nexec "+real+" \"$@\"\n")
+	check := func(ok bool, codes float64) {
+		t.Helper()
+		g := w.general()
+		got, _ := g["error_codes"].(map[string]any)["RETENTION_FAILED"].(float64)
+		if g["retention_ok"] != ok || got != codes || g["last_result"] != "success" {
+			t.Fatalf("status = %v, want retention_ok %v, %v RETENTION_FAILED and an unaffected backup", g, ok, codes)
+		}
+	}
+	t.Setenv("GOKUPPER_TEST_PURGE_FAILS", "1")
+	if out, err := w.run("backup"); err != nil || !strings.Contains(out, "RETENTION_FAILED") {
+		t.Fatalf("the backup itself is good: %v\n%s", err, out)
+	}
+	check(false, 1)
+	if out, err := w.run("retention"); err == nil {
+		t.Fatalf("retention reported success:\n%s", out)
+	}
+	check(false, 1)
+	t.Setenv("GOKUPPER_TEST_PURGE_FAILS", "")
+	if out, err := w.run("retention"); err != nil {
+		t.Fatal(out)
+	}
+	check(true, 0)
+	if n := len(w.sets()); n != 1 {
+		t.Fatalf("%d sets left, want 1", n)
+	}
+}
+
+// A checksum check is not a restore test.
+func TestVerifyRecordsItsOwnTimestamp(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	if out, err := w.run("backup"); err != nil {
+		t.Fatal(out)
+	}
+	if out, err := w.run("verify", "--quick"); err != nil || w.general()["last_verify_at"] != nil {
+		t.Fatalf("verify --quick: %v, last_verify_at %v\n%s", err, w.general()["last_verify_at"], out)
+	}
+	if out, err := w.run("verify"); err != nil {
+		t.Fatal(out)
+	}
+	g := w.general()
+	if g["last_verify_at"] == nil || g["last_restore_test_at"] != nil || g["last_restore_at"] != nil {
+		t.Fatalf("status after verify: %v", g)
 	}
 }

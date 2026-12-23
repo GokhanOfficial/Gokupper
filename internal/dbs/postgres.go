@@ -250,6 +250,28 @@ func leadingPGIdent(s string) (string, bool) {
 	return "", false
 }
 
+// pgUserObjects counts what `pg_restore --clean` could drop. Objects owned by an extension are
+// ignored: images such as postgis or timescaledb create them on a brand new server.
+const pgUserObjects = `SELECT
+(SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+ WHERE c.relkind IN ('r','p','v','m','S','f') AND n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+ AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=c.oid AND d.deptype='e'))
++(SELECT count(*) FROM pg_catalog.pg_proc f JOIN pg_catalog.pg_namespace n ON n.oid=f.pronamespace
+ WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+ AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_proc'::regclass AND d.objid=f.oid AND d.deptype='e'))
++(SELECT count(*) FROM pg_catalog.pg_largeobject_metadata)`
+
+func (p pgAdapter) Occupied(ctx context.Context, e *Env, in *Instance, db DBInfo) (string, error) {
+	if !in.hasDB(db.Name) {
+		return "", nil
+	}
+	out, err := p.psql(ctx, e, in, db.Name, pgUserObjects)
+	if err != nil {
+		return "", err
+	}
+	return describeCount(string(out), "tables, functions or large objects")
+}
+
 func (p pgAdapter) RestoreDB(ctx context.Context, e *Env, in *Instance, db DBInfo, r io.Reader) error {
 	exists, err := p.psql(ctx, e, in, in.Creds.DB, "SELECT 1 FROM pg_database WHERE datname="+sqlLit(db.Name))
 	if err != nil {

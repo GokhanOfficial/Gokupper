@@ -639,17 +639,19 @@ func (r *Repo) ApplyRetention(ctx context.Context, ret config.Retention, dry boo
 			return plan, fmt.Errorf("retention cannot confirm ownership of partial set %s: %w", id, err)
 		}
 	}
+	// One set that cannot be deleted must not keep every other expired set alive.
+	var failures []error
 	for _, id := range plan.Delete {
 		if err := purge(id, false); err != nil {
-			return plan, err
+			failures = append(failures, fmt.Errorf("delete set %s: %w", id, err))
 		}
 	}
 	for _, id := range plan.PartialDelete {
 		if err := purge(id, true); err != nil {
-			return plan, err
+			failures = append(failures, fmt.Errorf("delete partial set %s: %w", id, err))
 		}
 	}
-	return plan, nil
+	return plan, errors.Join(failures...)
 }
 
 // PruneIncomplete deletes only stale incomplete full sets (never touching any complete set) so
@@ -689,16 +691,18 @@ func (r *Repo) PruneIncomplete(ctx context.Context, ret config.Retention, dry bo
 		}
 	}
 	deleted := 0
+	var failures []error
 	for _, id := range ids {
 		if logf != nil {
 			logf("retention: %s %s (%s)", map[bool]string{true: "would delete", false: "deleting"}[dry], SetPath(id), reasons[id])
 		}
 		if !dry {
 			if err := r.RC.Purge(ctx, SetPath(id)); err != nil {
-				return deleted, err
+				failures = append(failures, fmt.Errorf("delete incomplete set %s: %w", id, err))
+				continue
 			}
 		}
 		deleted++
 	}
-	return deleted, nil
+	return deleted, errors.Join(failures...)
 }

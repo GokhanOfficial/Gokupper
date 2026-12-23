@@ -276,22 +276,40 @@ func (r redisAdapter) RestoreDB(ctx context.Context, e *Env, in *Instance, _ DBI
 	return runIn(cmd, &buf)
 }
 
+// redisDataScript lists the files a restore replaces or deletes.
+const redisDataScript = `for f in /data/dump.rdb /data/appendonlydir /data/appendonly.aof; do if [ -e "$f" ]; then echo "$f"; fi; done`
+
+// Occupied looks for an existing dataset in the stopped container's /data. A running server is
+// left to RestoreDB, which always refuses it.
+func (r redisAdapter) Occupied(ctx context.Context, e *Env, in *Instance, _ DBInfo) (string, error) {
+	if in.C.Running {
+		return "", nil
+	}
+	out, err := r.runWithVolumes(ctx, e, in, redisDataScript)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(lines(out), ", "), nil
+}
+
+// runWithVolumes runs a script in a throwaway container that mounts the volumes of the stopped
+// one, because a stopped container cannot be exec'd.
+func (redisAdapter) runWithVolumes(ctx context.Context, e *Env, in *Instance, script string) ([]byte, error) {
+	if in.C.Image == "" {
+		return nil, errors.New("container image unknown")
+	}
+	return e.D.Run(ctx, "run", "--rm", "--network", "none", "--user", "0",
+		"--volumes-from", in.C.Name, "--entrypoint", "sh", in.C.Image, "-c", script)
+}
+
 // aofCleanupScript drops the append-only files that would otherwise be replayed instead of
 // the restored dump.rdb.
 const aofCleanupScript = "rm -rf /data/appendonlydir /data/appendonly.aof*"
 
-// removeStaleAOF deletes leftover AOF files inside the container's /data. A stopped
-// container cannot be exec'd, so a throwaway container mounting the same volumes does the
-// removal. Missing files are fine (rm -f) and a failure here is recorded, never fatal:
+// removeStaleAOF deletes leftover AOF files inside the container's /data. Missing files are fine (rm -f) and a failure here is recorded, never fatal:
 // the RDB copy is still the best available dataset.
 func (r redisAdapter) removeStaleAOF(ctx context.Context, e *Env, in *Instance) {
-	if in.C.Image == "" {
-		in.Note("cannot remove stale AOF files: container image unknown")
-		return
-	}
-	_, err := e.D.Run(ctx, "run", "--rm", "--network", "none", "--user", "0",
-		"--volumes-from", in.C.Name, "--entrypoint", "sh", in.C.Image, "-c", aofCleanupScript)
-	if err != nil {
+	if _, err := r.runWithVolumes(ctx, e, in, aofCleanupScript); err != nil {
 		in.Note("could not remove stale AOF files (" + err.Error() + "); an active AOF may override the restored RDB")
 		return
 	}

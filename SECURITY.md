@@ -158,8 +158,9 @@ is available.
 - Give monitoring a signal on exit code 3: an incomplete backup is reported as a
   failed unit on purpose.
 - Verify restores. A backup that was never restored is a hypothesis, not a
-  backup: run `gokupper verify` regularly and a full `gokupper restore --dry-run`
-  after any change to the remote.
+  backup: run `gokupper verify` regularly, rehearse the files with
+  `gokupper restore --files-only --root DIR`, and rehearse the full restore on a
+  separate machine after any change to the remote.
 
 ## Scope
 

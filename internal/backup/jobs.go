@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"gokupper/internal/dbs"
+	"gokupper/internal/discover"
 	"gokupper/internal/dockerx"
 	"gokupper/internal/model"
 	"gokupper/internal/stream"
@@ -124,7 +125,9 @@ func (r *Runner) prepare(ctx context.Context, s *model.Source) (*prepared, error
 		for _, e := range s.Excludes {
 			o.Anchored = append(o.Anchored, r.relOf(e))
 		}
-		r.noteNestedMounts(s)
+		if err := r.checkNestedMounts(s); err != nil {
+			return nil, err
+		}
 		return &prepared{stream.TarProducer(o), noop}, nil
 	case model.KindFiles:
 		var rel []string
@@ -140,7 +143,9 @@ func (r *Runner) prepare(ctx context.Context, s *model.Source) (*prepared, error
 		for _, e := range s.Excludes {
 			o.Anchored = append(o.Anchored, "./"+strings.TrimPrefix(strings.TrimPrefix(e, s.Path), "/"))
 		}
-		r.noteNestedMounts(s)
+		if err := r.checkNestedMounts(s); err != nil {
+			return nil, err
+		}
 		return &prepared{stream.TarProducer(o), noop}, nil
 	case model.KindImage:
 		refs := []string{s.Image}
@@ -468,71 +473,19 @@ func isLockedMessage(msg string) bool {
 	return strings.Contains(m, "database is locked") || strings.Contains(m, "database table is locked")
 }
 
-// noteNestedMounts records mount points beneath the source that --one-file-system will skip, so a
-// truncated archive is never silent (GK-16).
-func (r *Runner) noteNestedMounts(s *model.Source) {
-	var skip []string
-	skip = append(skip, s.Excludes...)
-	skip = append(skip, r.Cfg.Exclude.Paths...)
-	if mounts := nestedMounts(s.Path, skip); len(mounts) > 0 {
-		s.Note("nested mount point(s) not archived due to --one-file-system: " + strings.Join(mounts, ", "))
-	}
-}
-
-// mountInfoPath is the proc file listing mounts; a variable so tests can substitute it.
-var mountInfoPath = "/proc/self/mountinfo"
-
-// nestedMounts returns mount points strictly beneath root, excluding pseudo filesystems and
-// already-excluded paths. It is best effort: without /proc/self/mountinfo nothing is reported.
-func nestedMounts(root string, excluded []string) []string {
-	b, err := os.ReadFile(mountInfoPath)
+// checkNestedMounts fails a source when a filesystem was mounted below it after discovery: tar
+// would skip it (--one-file-system) and nothing else reports it.
+func (r *Runner) checkNestedMounts(s *model.Source) error {
+	mounts, err := discover.NestedMounts(s, r.Cfg)
 	if err != nil {
-		return nil
+		return nil // discovery has already noted that mounts cannot be listed
 	}
-	root = filepath.Clean(root)
-	var out []string
-	for _, line := range strings.Split(string(b), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 5 {
-			continue
-		}
-		mp := unescapeMountPoint(fields[4])
-		if mp == root || !strings.HasPrefix(mp, root+"/") {
-			continue
-		}
-		if pseudoMount(mp) || excludedPath(mp, excluded) {
-			continue
-		}
-		out = append(out, mp)
-	}
-	return out
-}
-
-func unescapeMountPoint(s string) string {
-	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(s)
-}
-
-// pseudoMount lists kernel filesystems that are never part of a backup.
-func pseudoMount(p string) bool {
-	for _, prefix := range []string{"/proc", "/sys", "/dev", "/run"} {
-		if p == prefix || strings.HasPrefix(p, prefix+"/") {
-			return true
+	for _, mp := range mounts {
+		if !r.Inv.NestedMounts[mp] {
+			return fmt.Errorf("%s was mounted below %s after discovery and would not be archived", mp, s.Path)
 		}
 	}
-	return false
-}
-
-func excludedPath(p string, excluded []string) bool {
-	for _, e := range excluded {
-		if e == "" {
-			continue
-		}
-		e = filepath.Clean(e)
-		if p == e || strings.HasPrefix(p, e+"/") {
-			return true
-		}
-	}
-	return false
+	return nil
 }
 
 func unsupportedCollation(msg string) bool {

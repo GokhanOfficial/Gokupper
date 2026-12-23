@@ -44,6 +44,9 @@ jobs:
             echo "private paths or addresses found in tracked files" >&2
             exit 1
           fi
+      - name: Allow unprivileged user namespaces
+        # The nested mount test mounts a real filesystem; Ubuntu's default would skip it.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Vet and test
         run: make vet test-race
       - name: Cross-check arm64 build
@@ -100,9 +103,44 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  docker-dr:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rclone sqlite3
+      - name: Pull database images
+        shell: bash
+        run: |
+          mapfile -t images < <(sed -nE 's/.*image: +"?([a-z]+:[a-z0-9.-]+).*/\1/p' docker_test.go | sort -u)
+          for image in "${images[@]}"; do
+            for attempt in 1 2 3; do
+              docker pull --quiet "$image" && break
+              if [[ "$attempt" == 3 ]]; then exit 1; fi
+              sleep 15
+            done
+          done
+      - name: Back up, destroy and restore real databases
+        shell: bash
+        run: |
+          set -euo pipefail
+          make test-docker | tee "$RUNNER_TEMP/docker-tests.log"
+          # A skipped test also exits 0, so require proof that the recovery really ran.
+          grep -q '^--- PASS: TestDockerPostgresDisasterRecovery ' "$RUNNER_TEMP/docker-tests.log"
+          grep -q '^--- PASS: TestDockerPopulatedDatabasesNeedOverwrite ' "$RUNNER_TEMP/docker-tests.log"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/docker-tests.log"; then exit 1; fi
+
   release:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, docker-dr]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:

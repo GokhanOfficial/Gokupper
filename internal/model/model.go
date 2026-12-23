@@ -1,7 +1,10 @@
 // Package model holds the data types shared between discovery, backup and restore.
 package model
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Source states (see PROMPT §4).
 const (
@@ -57,6 +60,21 @@ type Source struct {
 
 // Note appends a human-readable note (consistency limitation, etc).
 func (s *Source) Note(n string) { s.Notes = append(s.Notes, n) }
+
+const coldDatabaseNote = "cold copy of stopped database container "
+
+// NoteColdDatabase marks a volume that holds the raw data files of a stopped database.
+func (s *Source) NoteColdDatabase(container string) { s.Note(coldDatabaseNote + container) }
+
+// ColdDatabase returns the container recorded by NoteColdDatabase, or "".
+func (s *Source) ColdDatabase() string {
+	for _, n := range s.Notes {
+		if c, ok := strings.CutPrefix(n, coldDatabaseNote); ok {
+			return c
+		}
+	}
+	return ""
+}
 
 // Required reports whether a failure of this source makes the set incomplete.
 func (s *Source) Required() bool {

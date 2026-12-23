@@ -77,6 +77,18 @@ func uniq(v []string) []string {
 	return out
 }
 
+// describeCount turns the output of a "how many objects" query into an Occupied answer.
+func describeCount(out, what string) (string, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil {
+		return "", fmt.Errorf("unexpected answer while counting %s: %q", what, out)
+	}
+	if n == 0 {
+		return "", nil
+	}
+	return fmt.Sprintf("%d %s", n, what), nil
+}
+
 func missingTools(ctx context.Context, e *Env, in *Instance, tools ...string) []string {
 	var miss []string
 	for _, t := range tools {

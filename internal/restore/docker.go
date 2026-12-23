@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -18,7 +19,6 @@ import (
 	"gokupper/internal/model"
 	"gokupper/internal/rclone"
 	"gokupper/internal/repo"
-	"gokupper/internal/stream"
 	"gokupper/internal/sysutil"
 )
 
@@ -72,26 +72,16 @@ func (e *Engine) loadInventory(ctx context.Context, rec *model.ArchiveRecord) er
 	return nil
 }
 
-// rebase maps an absolute path recorded on the backed-up host into the restore
-// root, so a drill under --root /tmp/drill finds /tmp/drill/srv/apps/foo where
-// the original host had /srv/apps/foo.
-func (e *Engine) rebase(path string) string {
-	if path == "" || e.opts.Root == "" || e.opts.Root == "/" {
-		return path
-	}
-	return filepath.Join(e.opts.Root, stream.CleanRel(path))
-}
-
-// composeCommand renders the equivalent shell command for a container's project,
-// with every path rebased, so the operator can repeat it verbatim.
+// composeCommand renders the equivalent shell command for a container's project, so the
+// operator can repeat it verbatim.
 func (e *Engine) composeCommand(name string) string {
 	for _, c := range e.conts {
 		if c.Name != name || c.ComposeProject == "" {
 			continue
 		}
-		args := []string{"docker", "compose", "-p", c.ComposeProject, "--project-directory", e.rebase(c.ComposeDir)}
+		args := []string{"docker", "compose", "-p", c.ComposeProject, "--project-directory", c.ComposeDir}
 		for _, f := range c.ComposeFiles {
-			args = append(args, "-f", e.rebase(f))
+			args = append(args, "-f", f)
 		}
 		args = append(args, "up", "-d")
 		if c.ComposeService != "" {
@@ -123,10 +113,7 @@ func (e *Engine) createDocker(ctx context.Context) error {
 			continue
 		}
 		if projects[c.ComposeProject] == nil {
-			projects[c.ComposeProject] = &proj{dir: e.rebase(c.ComposeDir), files: nil}
-			for _, f := range c.ComposeFiles {
-				projects[c.ComposeProject].files = append(projects[c.ComposeProject].files, e.rebase(f))
-			}
+			projects[c.ComposeProject] = &proj{dir: c.ComposeDir, files: c.ComposeFiles}
 		}
 	}
 	names := make([]string, 0, len(projects))
@@ -221,33 +208,113 @@ func (e *Engine) instanceFor(ctx context.Context, r model.SourceResult) (*dbs.In
 	return &dbs.Instance{C: c, Kind: r.Source.DBType, DataDirs: dbs.DataDirsFor(c, r.Source.DBType)}, nil
 }
 
-func (e *Engine) restoreDB(ctx context.Context, r model.SourceResult) error {
+// entrypointRe matches the init script of the official database images in `docker top` output.
+// While it runs, the server that answers is a temporary one about to be stopped, and the
+// databases it lists are incomplete. Afterwards the script has exec'd the real server.
+var entrypointRe = regexp.MustCompile(`sh \S*docker-entrypoint\.sh`)
+
+// readyInstance waits until the database server of r answers. Redis is restored before its
+// container starts, so it is returned as is.
+func (e *Engine) readyInstance(ctx context.Context, r model.SourceResult) (*dbs.Instance, error) {
 	in, err := e.instanceFor(ctx, r)
+	if err != nil || in.Kind == dbs.Redis || in.Kind == dbs.Valkey {
+		return in, err
+	}
+	a := dbs.AdapterFor(in.Kind)
+	env := &dbs.Env{D: e.D, Cfg: e.Cfg}
+	deadline := time.Now().Add(time.Duration(e.Cfg.Restore.HealthTimeoutSeconds) * time.Second)
+	for {
+		expired := time.Now().After(deadline)
+		// A probe that succeeds after the script is gone has reached the real server. Without
+		// `docker top`, or with an image whose script never exits, the probe alone decides.
+		if !e.initialized[r.Source.Container] {
+			top, _ := e.D.Run(ctx, "top", r.Source.Container)
+			e.initialized[r.Source.Container] = expired || !entrypointRe.Match(top)
+		}
+		if e.initialized[r.Source.Container] {
+			if in2, _ := e.instanceFor(ctx, r); in2 != nil {
+				in = in2
+			}
+			if err = a.Probe(ctx, env, in); err == nil {
+				return in, nil
+			}
+		}
+		if expired {
+			return nil, fmt.Errorf("database not ready/accessible: %w", err)
+		}
+		select {
+		case <-time.After(3 * time.Second):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+const needsOverwrite = "inspect it, then pass --overwrite to replace its data (existing files are replaced too)"
+
+// checkDatabaseTargets refuses to import into databases that already hold data unless
+// --overwrite was given: every import starts by dropping what is there.
+func (e *Engine) checkDatabaseTargets(ctx context.Context, rs []model.SourceResult) error {
+	if e.opts.Overwrite {
+		return nil
+	}
+	// Databases this restore already imported are not somebody else's data.
+	ours := map[[2]string]bool{}
+	for _, r := range e.man.Results {
+		if e.done[r.Source.ID] {
+			ours[[2]string{r.Source.Container, r.Source.DBName}] = true
+		}
+	}
+	env := &dbs.Env{D: e.D, Cfg: e.Cfg}
+	ready := map[string]*dbs.Instance{}
+	reported := map[string]bool{}
+	var failures []error
+	for _, r := range rs {
+		if e.done[r.Source.ID] {
+			continue
+		}
+		c := r.Source.Container
+		in := ready[c]
+		if in == nil {
+			var err error
+			if in, err = e.readyInstance(ctx, r); err != nil {
+				return fmt.Errorf("%s: %w", c, err)
+			}
+			ready[c] = in
+		}
+		targets := []dbs.DBInfo{{Name: r.Source.DBName}}
+		if r.Source.Kind == model.KindPostgresGlobals || r.Source.Kind == model.KindMySQLUsers {
+			// Accounts are shared by the whole server and replaying them resets passwords.
+			targets = in.DBs
+		}
+		for _, db := range targets {
+			name := c + "/" + db.Name
+			if ours[[2]string{c, db.Name}] || reported[name] {
+				continue
+			}
+			found, err := dbs.AdapterFor(in.Kind).Occupied(ctx, env, in, db)
+			if err != nil {
+				found = "unknown content, check failed: " + err.Error()
+			}
+			if found != "" {
+				reported[name] = true
+				failures = append(failures, fmt.Errorf("database %s is not empty (%s)", name, found))
+			}
+		}
+	}
+	if len(failures) > 0 {
+		failures = append(failures, errors.New(needsOverwrite))
+	}
+	return errors.Join(failures...)
+}
+
+func (e *Engine) restoreDB(ctx context.Context, r model.SourceResult) error {
+	in, err := e.readyInstance(ctx, r)
 	if err != nil {
 		return err
 	}
 	a := dbs.AdapterFor(in.Kind)
 	env := &dbs.Env{D: e.D, Cfg: e.Cfg}
-	if in.Kind != dbs.Redis && in.Kind != dbs.Valkey {
-		deadline := time.Now().Add(time.Duration(e.Cfg.Restore.HealthTimeoutSeconds) * time.Second)
-		for {
-			in2, _ := e.instanceFor(ctx, r)
-			if in2 != nil {
-				in = in2
-			}
-			if err = a.Probe(ctx, env, in); err == nil {
-				break
-			}
-			if time.Now().After(deadline) {
-				return fmt.Errorf("database not ready/accessible: %w", err)
-			}
-			select {
-			case <-time.After(3 * time.Second):
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-	}
 	if in.Kind == dbs.Postgres {
 		if err := dbs.CheckPGVersion(r.Source.Meta["major"], in.Major); err != nil {
 			return err

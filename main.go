@@ -48,7 +48,8 @@ Commands:
                                      show what would be protected, without backing up
   restore [options]                  disaster recovery from the latest complete set
       --latest --set ID --source ID --dry-run --resume --remote R --path P --yes
-      --install-deps --files-only --overwrite --root DIR --rclone-config FILE
+      --install-deps --files-only --overwrite --rclone-config FILE
+      --root DIR (rehearsal: files only, requires --files-only)
   list                               list backup sets, full sets first, then partial ones
   status                             print status.json
   verify [--latest] [--set ID] [--quick]   verify a set against its checksums
@@ -175,6 +176,8 @@ func cmdBackup(ctx context.Context, args []string) error {
 			return err
 		}
 		defer lock.Release()
+		// A run that finished while this one was starting has updated the file since setup.
+		e.st = status.Load(e.st.Path, version, e.cfg.StatusHistory)
 	}
 	r := &backup.Runner{Cfg: e.cfg, Home: e.home, Version: version, RC: e.rc, Repo: &repo.Repo{RC: e.rc}, D: dockerx.New(),
 		Log: e.log, Tmp: e.tmp, Status: e.st, Out: os.Stdout}
@@ -276,7 +279,7 @@ func cmdRestore(ctx context.Context, args []string) error {
 	fs.BoolVar(&o.Yes, "yes", false, "do not ask for confirmation")
 	fs.BoolVar(&o.InstallDeps, "install-deps", false, "apt-get install missing tools")
 	fs.BoolVar(&o.FilesOnly, "files-only", false, "skip all Docker phases")
-	fs.StringVar(&o.Root, "root", "/", "extraction root for file archives")
+	fs.StringVar(&o.Root, "root", "/", "extraction root for file archives; requires --files-only")
 	fs.BoolVar(&o.Overwrite, "overwrite", false, "replace existing files (default keeps them)")
 	remote := fs.String("remote", "", "rclone remote")
 	rpath := fs.String("path", "", "repository path inside the remote")
@@ -392,7 +395,7 @@ func cmdVerify(ctx context.Context, args []string) error {
 		return fmt.Errorf("cannot combine --latest and --set")
 	}
 	// --quick only stats objects, so it stays read-only; a full verify records
-	// last_restore_test_at in status.json and therefore needs local state (GK-07).
+	// last_verify_at in status.json and therefore needs local state (GK-07).
 	e, err := setupEnvironment(*quick)
 	if err != nil {
 		return err
@@ -436,8 +439,10 @@ func cmdVerify(ctx context.Context, args []string) error {
 		return fmt.Errorf("set %s: %d archive(s) failed verification", id, bad)
 	}
 	fmt.Printf("set %s verified OK (%d archives)\n", id, len(cs.Files))
-	if !*quick && e.st != nil {
-		_ = e.st.SetRestoreTest(time.Now().UTC())
+	if !*quick {
+		if err := e.st.SetVerify(time.Now().UTC()); err != nil {
+			fmt.Fprintln(os.Stderr, "warning: could not record the verification in status.json:", err)
+		}
 	}
 	return nil
 }
@@ -459,6 +464,11 @@ func cmdRetention(ctx context.Context, args []string) error {
 		defer lock.Release()
 	}
 	plan, err := repoOf(e).ApplyRetention(ctx, e.cfg.Retention, *dry, func(f string, a ...any) { fmt.Printf(f+"\n", a...) })
+	if !*dry {
+		if serr := e.st.SetRetention(err == nil); serr != nil {
+			fmt.Fprintln(os.Stderr, "warning: could not record the retention result in status.json:", serr)
+		}
+	}
 	if err != nil {
 		return err
 	}

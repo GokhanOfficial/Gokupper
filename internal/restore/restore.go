@@ -38,7 +38,7 @@ type Options struct {
 	InstallDeps bool
 	FilesOnly   bool   // skip all Docker phases
 	Overwrite   bool   // replace existing files (default: existing files are kept)
-	Root        string // extraction root for file archives (default "/")
+	Root        string // extraction root for file archives (default "/"); anything else requires FilesOnly
 }
 
 type Engine struct {
@@ -63,6 +63,8 @@ type Engine struct {
 	warnings   []string
 	inv        *invDoc
 	conts      []dockerx.Container
+	// initialized lists database containers whose first-start script has finished.
+	initialized map[string]bool
 }
 
 type invDoc struct {
@@ -236,6 +238,7 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 	e.opts = opts
 	e.done = map[string]bool{}
 	e.extracting = map[string]bool{}
+	e.initialized = map[string]bool{}
 	if e.opts.Root == "" {
 		e.opts.Root = "/"
 	}
@@ -244,6 +247,11 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 		return err
 	}
 	e.opts.Root = root
+	// Containers, volumes and databases belong to the Docker daemon, not to a directory:
+	// --root cannot redirect them, so a rehearsal would run against the live ones.
+	if root != "/" && !opts.FilesOnly {
+		return fmt.Errorf("--root %s only redirects files; Docker containers, volumes and databases would still be restored on this host: add --files-only for a rehearsal, or rehearse the full restore on a separate machine", root)
+	}
 	start := time.Now()
 	// 3. choose the set
 	var warn string
@@ -381,10 +389,18 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 		redis := byKind(model.KindRedis)
 		databases := byKind(model.KindPostgresGlobals, model.KindMySQLUsers, model.KindPostgres, model.KindMongo, model.KindMySQL)
 		if len(failed) == 0 {
+			fail("redis targets", e.checkDatabaseTargets(ctx, redis))
+		}
+		if len(failed) == 0 {
 			do("redis before start", redis, e.restoreDB)
 		}
 		if len(failed) == 0 {
 			fail("start databases", e.startDatabases(ctx, append(redis, databases...)))
+		}
+		// Every target is checked before the first import, so a refusal never leaves the
+		// server half restored.
+		if len(failed) == 0 {
+			fail("database targets", e.checkDatabaseTargets(ctx, databases))
 		}
 		if len(failed) == 0 {
 			do("database", databases, e.restoreDB)
@@ -403,7 +419,10 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 		e.pf("WARNING: %s\n", w)
 	}
 	if e.Status != nil {
-		_ = e.Status.SetRestore(time.Now().UTC())
+		rehearsal := e.opts.Root != "/" && e.opts.SourceID == "" && !e.man.Partial
+		if err := e.Status.SetRestore(time.Now().UTC(), len(failed) == 0, rehearsal); err != nil {
+			e.pf("WARNING: could not record the result in status.json: %v\n", err)
+		}
 	}
 	e.pf("restore finished in %s, %d failure(s)\n", time.Since(start).Round(time.Second), len(failed))
 	if len(failed) > 0 {
@@ -614,21 +633,8 @@ func (e *Engine) plan(srcs []model.SourceResult) {
 		e.pf("  %-9s %-14s %10d B  -> %s%s\n", r.Source.Kind, r.Source.ID, r.Archive.Size, dest, mark)
 	}
 	e.pf("total download: %d MiB, one archive at a time\n", total>>20)
-	if e.opts.Root != "/" && !e.opts.FilesOnly {
-		// Compose project directories and config files come from the backed-up
-		// host, so the plan states where they will be looked up on this host.
-		e.pf("absolute paths, Docker Compose project directories and -f files are rebased under --root %s\n", e.opts.Root)
-		seen := map[string]bool{}
-		for _, c := range e.conts {
-			if c.ComposeProject == "" || seen[c.ComposeProject] {
-				continue
-			}
-			seen[c.ComposeProject] = true
-			e.pf("  compose %-20s --project-directory %s\n", c.ComposeProject, e.rebase(c.ComposeDir))
-			for _, f := range c.ComposeFiles {
-				e.pf("  compose %-20s -f %s\n", c.ComposeProject, e.rebase(f))
-			}
-		}
+	if e.opts.Root != "/" {
+		e.pf("files are extracted under --root %s; Docker is not touched\n", e.opts.Root)
 	}
 	for _, w := range e.warnings {
 		e.pf("WARNING: %s\n", w)
@@ -886,6 +892,17 @@ func (e *Engine) restoreVolume(ctx context.Context, r model.SourceResult) error 
 	mp, err := e.volumeMountpoint(ctx, r.Source.Volume)
 	if err != nil {
 		return err
+	}
+	// Mixing the files of a cold database copy with those of an existing server corrupts both,
+	// so "keep existing files" is not a safe default here.
+	if db := r.Source.ColdDatabase(); db != "" && !e.opts.Overwrite {
+		ents, err := os.ReadDir(mp)
+		if err != nil {
+			return err
+		}
+		if len(ents) > 0 {
+			return fmt.Errorf("volume %s already contains files and holds the raw data of database container %s: %s", r.Source.Volume, db, needsOverwrite)
+		}
 	}
 	return e.extractVerified(ctx, r, Rules{Any: true}, mp)
 }

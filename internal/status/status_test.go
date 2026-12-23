@@ -67,3 +67,105 @@ func TestDatabaseLockedCodeIsAnonymousAndAccepted(t *testing.T) {
 		t.Fatalf("error_count = %d, want 2", c)
 	}
 }
+
+// verify and restore can finish while a backup, which loaded status.json hours earlier, is
+// still running. Neither side may write back its stale copy of the other's fields.
+func TestConcurrentCommandsKeepEachOthersFields(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "status.json")
+	now := time.Now().UTC()
+	backup, verify, restore := Load(p, "1", 20), Load(p, "1", 20), Load(p, "1", 20)
+	backup.Begin(now)
+	if err := verify.SetVerify(now); err != nil {
+		t.Fatal(err)
+	}
+	if err := restore.SetRestore(now, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := backup.FinishBackup(RunInput{Start: now, End: now, Complete: true, Run: Run{Archives: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify.SetVerify(now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	s := Load(p, "1", 20).S
+	g := s.General
+	if len(s.Runs) != 1 || g.LastResult == nil || *g.LastResult != "success" || g.State != "idle" {
+		t.Errorf("the backup result was lost: %+v", g)
+	}
+	if g.LastVerifyAt == nil || !g.LastVerifyAt.Equal(now.Add(time.Hour)) {
+		t.Errorf("last_verify_at = %v", g.LastVerifyAt)
+	}
+	if g.LastRestoreAt == nil || g.LastRestoreResult == nil || *g.LastRestoreResult != "failed" {
+		t.Errorf("the restore result was lost: %v %v", g.LastRestoreAt, g.LastRestoreResult)
+	}
+	if g.LastRestoreTestAt != nil {
+		t.Error("a failed rehearsal counts as a restore test")
+	}
+	if err := restore.SetRestore(now, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if g := Load(p, "1", 20).S.General; g.LastRestoreTestAt == nil || *g.LastRestoreResult != "success" {
+		t.Errorf("a successful rehearsal was not recorded: %+v", g)
+	}
+}
+
+func TestStatusWritersWaitForEachOther(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "status.json")
+	tr := Load(p, "1", 20)
+	l, err := tr.lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- Load(p, "1", 20).SetVerify(time.Now()) }()
+	select {
+	case err := <-done:
+		t.Fatalf("status.json was written without the lock: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	l.Release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRetentionOutcome(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "status.json")
+	tr := Load(p, "1", 20)
+	if tr.S.General.RetentionOK != nil {
+		t.Fatal("retention_ok must be null before the first retention run")
+	}
+	for range 2 { // a repeated failure is one problem, not two
+		if err := tr.SetRetention(false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g := Load(p, "1", 20).S.General
+	if g.RetentionOK == nil || *g.RetentionOK || g.ErrorCodes["RETENTION_FAILED"] != 1 || g.ErrorCount != 1 {
+		t.Fatalf("failure: %+v", g)
+	}
+	if err := tr.SetRetention(true); err != nil {
+		t.Fatal(err)
+	}
+	g = Load(p, "1", 20).S.General
+	if g.RetentionOK == nil || !*g.RetentionOK || len(g.ErrorCodes) != 0 || g.ErrorCount != 0 {
+		t.Fatalf("recovery: %+v", g)
+	}
+}
+
+// Before schema 2 `verify` wrote last_restore_test_at, so old files claim restore tests that
+// never happened.
+func TestOldVerifyTimestampIsNotARestoreTest(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "status.json")
+	old := `{"general":{"schema_version":1,"last_restore_test_at":"2026-12-01T03:00:00Z"}}`
+	if err := os.WriteFile(p, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Load(p, "1", 20).SetRetention(true); err != nil {
+		t.Fatal(err)
+	}
+	g := Load(p, "1", 20).S.General
+	if g.LastRestoreTestAt != nil || g.LastVerifyAt == nil || g.LastVerifyAt.Day() != 1 {
+		t.Fatalf("last_restore_test_at = %v, last_verify_at = %v", g.LastRestoreTestAt, g.LastVerifyAt)
+	}
+}
