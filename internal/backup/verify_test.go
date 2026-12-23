@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"gokupper/internal/config"
+	"gokupper/internal/dbs"
 	"gokupper/internal/discover"
 	"gokupper/internal/dockerx"
 	"gokupper/internal/model"
@@ -151,6 +152,28 @@ func TestClassifyUsesTypesNotNames(t *testing.T) {
 		if got := classify(tc.err); got != tc.want {
 			t.Errorf("classify(%v) = %s, want %s", tc.err, got, tc.want)
 		}
+	}
+}
+
+// The client tool dies of a closed pipe when the local disk is full; the disk is the cause.
+func TestFullDiskDuringADumpIsReportedAsSuch(t *testing.T) {
+	r := newRunnerIn(t, t.TempDir())
+	docker := filepath.Join(r.Home, "docker")
+	if err := os.WriteFile(docker, []byte("#!/bin/sh\nexec cat /dev/zero\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r.D = &dockerx.Docker{Bin: docker}
+	r.Cfg.MinFreeDiskMB = 0
+	f, err := r.Tmp.Create("dump")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Remove()
+	w := &guardWriter{f: f, dir: r.Tmp.Dir, minFree: 1 << 62}
+	in := &dbs.Instance{Kind: dbs.Postgres, C: &dockerx.Container{Name: "db"}}
+	err = dbs.AdapterFor(dbs.Postgres).DumpDB(context.Background(), &dbs.Env{D: r.D, Cfg: r.Cfg}, in, "app", w)
+	if !errors.Is(err, ErrLocalDisk) || classify(err) != status.ErrDiskSpace {
+		t.Fatalf("err = %v, code %s", err, classify(err))
 	}
 }
 

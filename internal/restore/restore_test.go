@@ -1349,6 +1349,55 @@ func TestInterruptedDownloadStopsAtOnce(t *testing.T) {
 	}
 }
 
+// The hint after an interruption must name a command that Gokupper then accepts.
+func TestInterruptionHintMatchesTheJournal(t *testing.T) {
+	for _, extracting := range []bool{false, true} {
+		f := newFixture(t)
+		f.withTmp()
+		ctx, cancel := context.WithCancel(context.Background())
+		var set model.Manifest
+		sums := repo.Checksums{Files: map[string]repo.FileSum{}}
+		for _, id := range []string{"files-a", "files-b"} {
+			rec := f.archive("projects/"+id+".tar.gz", tarGz(t, gzEntry{"srv/" + id, []byte("x")}))
+			sums.Files[rec.Path] = repo.FileSum{SHA256: rec.SHA256, Size: rec.Size}
+			set.Results = append(set.Results, model.SourceResult{Source: model.Source{ID: id, Kind: model.KindFiles, Files: []string{"/srv/" + id}}, Archive: rec})
+			set.RestoreOrder = append(set.RestoreOrder, id)
+		}
+		set.SetID, set.OS, set.Arch, set.Complete = testSetID, "linux", runtime.GOARCH, true
+		mb, cb := mustJSON(t, set), mustJSON(t, sums)
+		f.writeSetFile(repo.ManifestName, mb)
+		f.writeSetFile(repo.ChecksumName, cb)
+		f.writeSetFile(repo.MarkerName, mustJSON(t, repo.Marker{SetID: testSetID, Tool: "gokupper test"}))
+		f.writeSetFile(repo.CompleteName, mustJSON(t, model.Complete{SetID: testSetID, ManifestSHA256: repo.Sum(mb), ChecksumsSHA: repo.Sum(cb)}))
+		// The interruption arrives while tar runs, or while the first archive is downloaded.
+		tool, args := "tar", `if [ "$1" = -x ]; then touch "$FLAG"; exec sleep 30; fi; exec /usr/bin/env -i PATH=/usr/bin:/bin tar "$@"`
+		if !extracting {
+			tool, args = "rclone", strings.Replace(strings.TrimPrefix(fakeRcloneScript, "#!/bin/sh\n"), "cat)\n", "cat)\n\tcase \"$1\" in *.tar.gz) touch \"$FLAG\"; exec sleep 30 ;; esac\n", 1)
+		}
+		flag := filepath.Join(f.dir, "flag")
+		t.Setenv("FLAG", flag)
+		f.writeScript(tool, "#!/bin/sh\n"+args)
+		t.Setenv("PATH", f.bin+":"+os.Getenv("PATH"))
+		go func() {
+			for ctx.Err() == nil {
+				if _, err := os.Stat(flag); err == nil {
+					cancel()
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+		err := f.e.Run(ctx, Options{SetID: testSetID, Yes: true, FilesOnly: true, Root: filepath.Join(f.dir, "root")})
+		cancel()
+		want := "--resume to continue"
+		if extracting {
+			want = "without --resume"
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("extracting=%v: %v", extracting, err)
+		}
+	}
+}
+
 func TestDownloadBackoff(t *testing.T) {
 	defer func(f func(time.Duration, time.Duration, error) time.Duration) { fetchBackoff = f }(fetchBackoff)
 	for _, tc := range []struct {

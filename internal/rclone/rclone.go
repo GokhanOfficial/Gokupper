@@ -100,20 +100,31 @@ func NewCmdError(sub string, err error, stderr string) *CmdError {
 	return &CmdError{Args: sub, Code: code, Stderr: stderr}
 }
 
-func (c *Client) run(ctx context.Context, stdin io.Reader, stdout io.Writer, sub ...string) error {
+// notFound reports rclone's exit codes for a missing directory or file.
+func (e *CmdError) notFound() bool { return e.Code == 3 || e.Code == 4 }
+
+func (c *Client) exec(ctx context.Context, stdin io.Reader, stdout io.Writer, sub ...string) *CmdError {
 	cmd := exec.CommandContext(ctx, c.Bin, c.base(sub...)...)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	errb := sysutil.NewLimitedBuffer(4096)
 	cmd.Stderr = errb
 	if err := cmd.Run(); err != nil {
-		ce := NewCmdError(sub[0], err, errb.String())
-		if ce.Code == 3 || ce.Code == 4 || strings.Contains(ce.Stderr, "directory not found") || strings.Contains(ce.Stderr, "object not found") {
-			return ErrNotFound
-		}
-		return ce
+		return NewCmdError(sub[0], err, errb.String())
 	}
 	return nil
+}
+
+// run is exec for commands that work on a single object or directory.
+func (c *Client) run(ctx context.Context, stdin io.Reader, stdout io.Writer, sub ...string) error {
+	ce := c.exec(ctx, stdin, stdout, sub...)
+	if ce == nil {
+		return nil
+	}
+	if ce.notFound() || strings.Contains(ce.Stderr, "directory not found") || strings.Contains(ce.Stderr, "object not found") {
+		return ErrNotFound
+	}
+	return ce
 }
 
 // out runs rclone and captures stdout.
@@ -256,19 +267,21 @@ type Entry struct {
 }
 
 // CopyTo downloads the listed files (relative to rel) into the local directory dir with one
-// rclone process. Files that do not exist are left out without an error.
+// rclone process. Files that do not exist are left out without an error. After any other error,
+// the files that could be read are in dir nevertheless.
 func (c *Client) CopyTo(ctx context.Context, rel string, files []string, dir string) error {
 	if len(files) == 0 {
 		return nil
 	}
 	list := strings.Join(files, "\n") + "\n"
-	err := c.Retry(ctx, func() error {
-		return c.run(ctx, strings.NewReader(list), nil, "copy", "--files-from-raw", "-", "--no-traverse", c.Full(rel), dir)
-	})
-	if errors.Is(err, ErrNotFound) {
+	return c.Retry(ctx, func() error {
+		// A message about one missing object can come with a failure of the others, so only the
+		// exit code counts here.
+		if ce := c.exec(ctx, strings.NewReader(list), nil, "copy", "--files-from-raw", "-", "--no-traverse", c.Full(rel), dir); ce != nil && !ce.notFound() {
+			return ce
+		}
 		return nil
-	}
-	return err
+	})
 }
 
 // List lists rel (non-recursive unless recursive).

@@ -32,13 +32,32 @@ func AuthFailed(err error) bool {
 
 // runTo runs cmd with stdout streamed to w (no buffering of dumps) and bounded stderr.
 func runTo(cmd *exec.Cmd, w io.Writer, secrets ...string) error {
-	cmd.Stdout = w
+	out := &failingWriter{w: w}
+	cmd.Stdout = out
 	eb := sysutil.NewLimitedBuffer(4096)
 	cmd.Stderr = eb
 	if err := cmd.Run(); err != nil {
+		if out.err != nil {
+			err = out.err
+		}
 		return &dockerx.ExecError{Tool: cmd.Args[len(cmd.Args)-1], Err: err, Stderr: scrub(eb.String(), secrets)}
 	}
 	return nil
+}
+
+// failingWriter remembers why w failed. The tool then dies of a closed pipe, and exec reports only
+// that, although a full disk is the cause.
+type failingWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (f *failingWriter) Write(p []byte) (int, error) {
+	n, err := f.w.Write(p)
+	if err != nil {
+		f.err = err
+	}
+	return n, err
 }
 
 func runIn(cmd *exec.Cmd, r io.Reader, secrets ...string) error {

@@ -71,6 +71,8 @@ and `config.json` needs no changes. **Run `gokupper doctor` after upgrading**, s
   and the upload.
 - Error codes in `status.json` no longer depend on words such as `auth` or `rclone`
   in the names of projects and paths.
+- A disk that fills up during a database dump is reported as
+  `INSUFFICIENT_DISK_SPACE`, and the dump is not repeated.
 - A password read from `databases[].password_file` no longer influences the
   `config_sha256` of the manifest.
 

@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -338,7 +340,11 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 			if ctx.Err() != nil {
 				if !interrupted {
 					interrupted = true
-					fail("interrupted", errors.New("the remaining sources were not restored; repeat the command with --resume to continue"))
+					err := errors.New("the remaining sources were not restored; repeat the command with --resume to continue")
+					if len(e.extracting) > 0 {
+						err = interruptedExtraction(slices.Sorted(maps.Keys(e.extracting)))
+					}
+					fail("interrupted", err)
 				}
 				return
 			}

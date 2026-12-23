@@ -164,16 +164,104 @@ func TestUnsupportedHashIsRemembered(t *testing.T) {
 	}
 }
 
-// A set that is deleted while the repository is listed must not make it look empty.
-func TestVanishingSetIsNotAnEmptyRepository(t *testing.T) {
+// One set that vanishes or a foreign directory that cannot be read fails a recursive listing. The
+// remaining sets must still be found.
+func TestListingSurvivesAnUnreadableDirectory(t *testing.T) {
+	ctx := context.Background()
 	r, root := localRepo(t)
-	if sets, err := r.ListSets(context.Background()); err != nil || len(sets) != 0 {
+	if sets, err := r.ListSets(ctx); err != nil || len(sets) != 0 {
 		t.Fatalf("a repository without sets: %v, %v", sets, err)
 	}
 	writeCompleteSet(t, root, set(1, true))
-	wrapRclone(t, r, `if [ "$2" = -R ]; then echo 'directory not found' >&2; exit 3; fi`)
-	if sets, err := r.ListSets(context.Background()); err == nil {
-		t.Fatalf("got %v without an error", sets)
+	writeCompleteSet(t, root, set(2, true))
+	for _, failure := range []string{"echo 'directory not found' >&2; exit 3", "echo 'permission denied' >&2; exit 6"} {
+		wrapRclone(t, r, `case "$*" in *' -R '*/sets|'lsjson --max-depth'*) `+failure+` ;; esac`)
+		sets, err := r.ListSets(ctx)
+		if err != nil || len(sets) != 2 || !sets[0].Marker || !sets[1].Complete {
+			t.Fatalf("%s: %+v, %v", failure, sets, err)
+		}
+		plan, err := r.ApplyRetention(ctx, config.Retention{Daily: 1}, true, nil)
+		if err != nil || len(plan.Keep) != 1 || len(plan.Delete) != 1 {
+			t.Fatalf("%s: plan %+v, %v", failure, plan, err)
+		}
+	}
+	wrapRclone(t, r, `if [ "$1" = lsjson ]; then echo 'connection refused' >&2; exit 1; fi`)
+	if sets, err := r.ListSets(ctx); err == nil {
+		t.Fatalf("an unreachable remote looks like %v", sets)
+	}
+}
+
+// A listing that misses complete.json makes a good set look like the leftover of a failed run.
+func TestRetentionRechecksIncompleteSets(t *testing.T) {
+	ctx := context.Background()
+	r, root := localRepo(t)
+	good, newest := set(1, true), set(2, true)
+	writeCompleteSet(t, root, good)
+	writeCompleteSet(t, root, newest)
+	if err := os.Mkdir(filepath.Join(root, PartialDir), 0o700); err != nil { // the script below hides exit codes
+		t.Fatal(err)
+	}
+	bin := r.RC.Bin
+	wrapRclone(t, r, `if [ "$1" = lsjson ]; then "`+realRclone(t)+`" "$@" | grep -v '`+good.ID+`/complete.json'; exit; fi`)
+	sets, err := r.ListSets(ctx)
+	if err != nil || len(sets) != 2 || sets[0].Complete {
+		t.Fatalf("the listing should hide complete.json: %+v, %v", sets, err)
+	}
+	if _, err := r.ApplyRetention(ctx, config.Retention{Daily: 7}, false, nil); err == nil || !strings.Contains(err.Error(), CompleteName) {
+		t.Errorf("ApplyRetention = %v", err)
+	}
+	if n, err := r.PruneIncomplete(ctx, config.Retention{Daily: 7}, false, nil); err == nil || n != 0 {
+		t.Errorf("PruneIncomplete deleted %d, %v", n, err)
+	}
+	r.RC.Bin = bin
+	if _, _, err := r.LoadManifest(ctx, good.ID); err != nil {
+		t.Fatalf("a complete set was deleted: %v", err)
+	}
+}
+
+func realRclone(t *testing.T) string {
+	t.Helper()
+	bin, err := exec.LookPath("rclone")
+	if err != nil {
+		t.Skip("rclone missing")
+	}
+	return bin
+}
+
+// `list` is what an operator uses to find another set when one is damaged.
+func TestOneUnreadableDocumentAffectsOnlyItsSet(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	ctx := context.Background()
+	r, root := localRepo(t)
+	bad, good := set(1, true), set(2, true)
+	manifest := filepath.Join(writeCompleteSet(t, root, bad), ManifestName)
+	writeCompleteSet(t, root, good)
+	if err := os.Chmod(manifest, 0); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]error{}
+	err := r.LoadSets(ctx, []SetInfo{bad, good}, func(s SetInfo, l Loaded) error {
+		got[s.ID] = l.Err
+		return nil
+	})
+	if err != nil || len(got) != 2 || got[good.ID] != nil {
+		t.Fatalf("results = %v, %v", got, err)
+	}
+	if e := got[bad.ID]; e == nil || errors.Is(e, rclone.ErrNotFound) || !strings.Contains(e.Error(), "permission denied") {
+		t.Errorf("the damaged set reports %v", e)
+	}
+}
+
+// "object not found" about one file must not hide that the others could not be read.
+func TestMixedCopyFailureIsNotAMissingFile(t *testing.T) {
+	r, root := localRepo(t)
+	s := set(1, true)
+	writeCompleteSet(t, root, s)
+	wrapRclone(t, r, `if [ "$1" = copy ]; then echo 'object not found' >&2; echo '429 Too Many Requests' >&2; exit 1; fi`)
+	if _, _, err := r.LoadManifest(context.Background(), s.ID); err == nil || errors.Is(err, rclone.ErrNotFound) || !rclone.IsRateLimited(err) {
+		t.Fatalf("err = %v", err)
 	}
 }
 
