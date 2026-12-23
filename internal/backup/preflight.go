@@ -21,17 +21,13 @@ type Check struct {
 	Detail string
 }
 
-// Preflight verifies tools, remote and disk. Used by backup (fatal ones abort) and by `doctor`.
-func Preflight(ctx context.Context, cfg *config.Config, rc *rclone.Client, home string) []Check {
-	return preflight(ctx, cfg, rc, home, false)
-}
-
-// PreflightReadOnly is Preflight for read-only commands (`doctor`, restore discovery): it creates
+// PreflightReadOnly verifies tools, remote and disk for read-only commands (`doctor`): it creates
 // no directory and measures free space on the filesystem Gokupper would use.
 func PreflightReadOnly(ctx context.Context, cfg *config.Config, rc *rclone.Client, home string) []Check {
 	return preflight(ctx, cfg, rc, home, true)
 }
 
+// preflight runs the checks of a backup, which its fatal failures abort.
 func preflight(ctx context.Context, cfg *config.Config, rc *rclone.Client, home string, readOnly bool) []Check {
 	var cs []Check
 	add := func(name string, ok, fatal bool, detail string) { cs = append(cs, Check{name, ok, fatal, detail}) }

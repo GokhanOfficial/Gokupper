@@ -2,11 +2,11 @@ package dbs
 
 import (
 	"archive/tar"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -169,7 +169,7 @@ func (r redisAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 		in.Note("cache-only Redis forced by databases[].force")
 	}
 	if aof == "yes" {
-		in.Note("AOF enabled: backup uses a fresh RDB snapshot via replication sync; stale AOF files are removed on restore (see RESTORE.md)")
+		in.Note("AOF enabled: backup uses a fresh RDB snapshot via replication sync; stale AOF files are removed on restore")
 	}
 	in.DBs = []DBInfo{{Name: "dataset"}}
 	in.State = "ok"
@@ -263,17 +263,42 @@ func (r redisAdapter) RestoreDB(ctx context.Context, e *Env, in *Instance, _ DBI
 	// A stale append-only file wins over dump.rdb at startup (appendonly yes), which would
 	// hide the restored snapshot and, with an empty AOF, wipe the dataset.
 	r.removeStaleAOF(ctx, e, in)
-	data, err := io.ReadAll(rd)
+	// `docker cp -` reads a tar stream, whose header needs the size up front. The snapshot can be
+	// larger than the free memory, so it is never loaded as a whole.
+	size, err := readerSize(rd)
 	if err != nil {
 		return err
 	}
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	_ = tw.WriteHeader(&tar.Header{Name: "dump.rdb", Mode: 0o644, Size: int64(len(data)), Uid: 999, Gid: 999, ModTime: time.Now(), Typeflag: tar.TypeReg})
-	_, _ = tw.Write(data)
-	_ = tw.Close()
-	cmd := exec.CommandContext(ctx, e.D.Bin, "cp", "-", in.C.Name+":/data")
-	return runIn(cmd, &buf)
+	pr, pw := io.Pipe()
+	go func() { pw.CloseWithError(writeRDBTar(pw, rd, size)) }()
+	defer pr.Close() // unblocks the writer when docker stops reading early
+	return runIn(exec.CommandContext(ctx, e.D.Bin, "cp", "-", in.C.Name+":/data"), pr)
+}
+
+func writeRDBTar(w io.Writer, rd io.Reader, size int64) error {
+	tw := tar.NewWriter(w)
+	if err := tw.WriteHeader(&tar.Header{Name: "dump.rdb", Mode: 0o644, Size: size, Uid: 999, Gid: 999, ModTime: time.Now(), Typeflag: tar.TypeReg}); err != nil {
+		return err
+	}
+	if _, err := io.Copy(tw, rd); err != nil {
+		return err
+	}
+	return tw.Close() // fails when rd was shorter than size
+}
+
+// readerSize returns how many bytes rd holds without consuming it.
+func readerSize(rd io.Reader) (int64, error) {
+	switch r := rd.(type) {
+	case interface{ Stat() (os.FileInfo, error) }:
+		st, err := r.Stat()
+		if err != nil {
+			return 0, err
+		}
+		return st.Size(), nil
+	case interface{ Len() int }:
+		return int64(r.Len()), nil
+	}
+	return 0, errors.New("the size of the redis snapshot is unknown")
 }
 
 // redisDataScript lists the files a restore replaces or deletes.

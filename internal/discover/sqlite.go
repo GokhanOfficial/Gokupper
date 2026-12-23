@@ -2,13 +2,14 @@
 package discover
 
 import (
-	"bytes"
 	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"gokupper/internal/sqlite"
 )
 
 // SQLite file classes.
@@ -20,8 +21,6 @@ const (
 	ClassOldBackup = "old-backup"
 	ClassLookalike = "sqlite-like-unverified" // db extension but no SQLite signature (encrypted/other format)
 )
-
-var sqliteMagic = []byte("SQLite format 3\x00")
 
 // SQLiteFile is one discovered file.
 type SQLiteFile struct {
@@ -148,8 +147,8 @@ func classify(p string, d fs.DirEntry) *SQLiteFile {
 		return nil
 	}
 	defer fh.Close()
-	hdr := make([]byte, 16)
-	if n, _ := fh.Read(hdr); n == 16 && bytes.Equal(hdr, sqliteMagic) {
+	hdr := make([]byte, len(sqlite.Magic))
+	if n, _ := fh.Read(hdr); n == len(hdr) && string(hdr) == sqlite.Magic {
 		f.Class = ClassMain
 		if looksLikeOldBackup(lower, p) {
 			f.Class = ClassOldBackup
@@ -170,15 +169,4 @@ func looksLikeOldBackup(lower, p string) bool {
 		}
 	}
 	return false
-}
-
-// Sidecars returns the existing -wal/-shm/-journal files next to a database.
-func Sidecars(dbPath string) []string {
-	var r []string
-	for _, s := range []string{"-wal", "-shm", "-journal"} {
-		if _, err := os.Lstat(dbPath + s); err == nil {
-			r = append(r, dbPath+s)
-		}
-	}
-	return r
 }

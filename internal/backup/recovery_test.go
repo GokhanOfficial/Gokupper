@@ -141,8 +141,8 @@ exec "$TEST_GOKUPPER_REAL_RCLONE" "$@"
 		t.Fatalf("expected an unverified commit failure, got %+v, %v", res, err)
 	}
 	latest, _, _, err := r.Repo.ResolveLatest(context.Background())
-	if err != nil || latest != first.SetID {
-		t.Fatalf("failed commit changed latest: %q, %v", latest, err)
+	if err != nil || latest.SetID != first.SetID {
+		t.Fatalf("failed commit changed latest: %+v, %v", latest, err)
 	}
 	updated := status.Load(r.Status.Path, r.Version, r.Cfg.StatusHistory).S.General
 	if updated.LastSuccessAt == nil || !updated.LastSuccessAt.Equal(*lastSuccess) ||

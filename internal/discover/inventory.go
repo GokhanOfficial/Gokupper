@@ -1,6 +1,7 @@
 package discover
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -217,7 +218,7 @@ func (b *Builder) Build(ctx context.Context) (*Inventory, error) {
 		}
 	}
 	inv.ExcludedContainers = excludedContainer
-	groupOf := func(c *dockerx.Container) string { return firstNonEmpty(c.ComposeProject, c.Name) }
+	groupOf := func(c *dockerx.Container) string { return cmp.Or(c.ComposeProject, c.Name) }
 
 	// ---- database instances ----
 	volCoveredBy := map[string]string{} // volume -> reason
@@ -675,7 +676,7 @@ func (b *Builder) Build(ctx context.Context) (*Inventory, error) {
 			}
 			reason := fmt.Sprintf("image no longer exists locally (removed while in use by %s); it cannot be saved, restore must pull or rebuild %s",
 				strings.Join(users, ","), strings.Join(refs, ","))
-			add(&model.Source{Kind: model.KindImage, Name: firstNonEmpty(strings.Join(refs, ","), id), Image: id, Group: group,
+			add(&model.Source{Kind: model.KindImage, Name: cmp.Or(strings.Join(refs, ","), id), Image: id, Group: group,
 				State: model.StateUnsupported, Reason: reason, Meta: map[string]string{"containers": strings.Join(users, ",")}})
 			inv.Notes = append(inv.Notes, "IMAGE_MISSING: "+id+" used by "+strings.Join(users, ",")+": "+reason)
 		}
@@ -684,7 +685,7 @@ func (b *Builder) Build(ctx context.Context) (*Inventory, error) {
 			if len(im.RepoDigests) > 0 {
 				continue // pullable from a registry
 			}
-			name := firstNonEmpty(strings.Join(im.Tags, ","), im.ID)
+			name := cmp.Or(strings.Join(im.Tags, ","), im.ID)
 			s := &model.Source{Kind: model.KindImage, Name: name, Image: im.ID, Group: "images", Meta: map[string]string{"tags": strings.Join(im.Tags, ",")}}
 			if !cfg.Discovery.SaveCustomImages {
 				s.State, s.Reason = model.StateExcluded, "custom image saving disabled"
@@ -851,13 +852,4 @@ func appendCSV(s, v string) string {
 		return v
 	}
 	return s + "," + v
-}
-
-func firstNonEmpty(v ...string) string {
-	for _, s := range v {
-		if s != "" {
-			return s
-		}
-	}
-	return ""
 }

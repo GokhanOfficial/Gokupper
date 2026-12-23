@@ -88,7 +88,7 @@ func (d *Docker) out(ctx context.Context, args ...string) ([]byte, error) {
 	cmd.Stdout = &o
 	cmd.Stderr = eb
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("docker %s: %v: %s", args[0], err, strings.TrimSpace(eb.String()))
+		return nil, fmt.Errorf("docker %s: %w: %s", args[0], err, strings.TrimSpace(eb.String()))
 	}
 	return o.Bytes(), nil
 }
@@ -382,6 +382,16 @@ func (d *Docker) ExecCmd(ctx context.Context, container string, env map[string]s
 	return cmd
 }
 
+// ExecError is a failed client tool that ran in a container.
+type ExecError struct {
+	Tool   string
+	Err    error // what exec returned, including errors of the writer that consumed the output
+	Stderr string
+}
+
+func (e *ExecError) Error() string { return fmt.Sprintf("%s: %v: %s", e.Tool, e.Err, e.Stderr) }
+func (e *ExecError) Unwrap() error { return e.Err }
+
 // ExecOut runs a command inside the container and returns stdout.
 func (d *Docker) ExecOut(ctx context.Context, container string, env map[string]string, argv ...string) ([]byte, error) {
 	cmd := d.ExecCmd(ctx, container, env, false, argv...)
@@ -390,7 +400,7 @@ func (d *Docker) ExecOut(ctx context.Context, container string, env map[string]s
 	cmd.Stdout = &o
 	cmd.Stderr = eb
 	if err := cmd.Run(); err != nil {
-		return o.Bytes(), fmt.Errorf("exec %s: %v: %s", argv[0], err, strings.TrimSpace(sysutil.Redact(eb.String())))
+		return o.Bytes(), &ExecError{Tool: "exec " + argv[0], Err: err, Stderr: strings.TrimSpace(sysutil.Redact(eb.String()))}
 	}
 	return o.Bytes(), nil
 }

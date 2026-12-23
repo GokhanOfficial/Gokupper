@@ -8,12 +8,14 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"gokupper/internal/sqlite"
 )
 
 func mkdb(t *testing.T, p string) {
 	t.Helper()
 	b := make([]byte, 4096)
-	copy(b, sqliteMagic)
+	copy(b, sqlite.Magic)
 	if err := os.WriteFile(p, b, 0o600); err != nil {
 		t.Fatal(err)
 	}

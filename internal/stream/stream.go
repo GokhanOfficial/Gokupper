@@ -3,6 +3,7 @@ package stream
 
 import (
 	"archive/tar"
+	"bufio"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -45,6 +46,10 @@ func (c *countWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// uploadBuffer collects compressed data before it is hashed and written to rclone. compress/flate
+// emits about 240 bytes at a time, and each write would otherwise be a system call of its own.
+const uploadBuffer = 64 << 10
+
 // Upload runs producer -> gzip(level) -> sha256 -> rclone rcat rel. Every stage's failure fails the upload.
 func Upload(ctx context.Context, rc *rclone.Client, rel string, level int, p Producer) (Result, error) {
 	start := time.Now()
@@ -55,11 +60,12 @@ func Upload(ctx context.Context, rc *rclone.Client, rel string, level int, p Pro
 		return Result{}, err
 	}
 	if err := cmd.Start(); err != nil {
-		return Result{}, fmt.Errorf("start rclone: %w", err)
+		return Result{}, rclone.NewCmdError("rcat", err, "")
 	}
 	h := sha256.New()
 	comp := &countWriter{w: io.MultiWriter(h, stdin)}
-	gz, err := gzip.NewWriterLevel(comp, level)
+	buf := bufio.NewWriterSize(comp, uploadBuffer)
+	gz, err := gzip.NewWriterLevel(buf, level)
 	if err != nil {
 		cancel()
 		_ = cmd.Wait()
@@ -69,7 +75,7 @@ func Upload(ctx context.Context, rc *rclone.Client, rel string, level int, p Pro
 	warns, perr := p(ctx, raw)
 	var gerr error
 	if perr == nil {
-		gerr = gz.Close()
+		gerr = errors.Join(gz.Close(), buf.Flush())
 	}
 	_ = stdin.Close()
 	if perr != nil || gerr != nil {
@@ -80,16 +86,16 @@ func Upload(ctx context.Context, rc *rclone.Client, rel string, level int, p Pro
 	case perr != nil && werr != nil && isBrokenPipe(perr):
 		// The producer only died because rclone closed the pipe: the rclone failure is the root cause
 		// (e.g. HTTP 429), and it must be what callers classify and back off on.
-		return Result{Warnings: warns}, fmt.Errorf("rclone rcat failed: %v: %s (producer: %v)", werr, strings.TrimSpace(errb.String()), perr)
+		return Result{Warnings: warns}, fmt.Errorf("%w (producer: %v)", rclone.NewCmdError("rcat", werr, errb.String()), perr)
 	case perr != nil:
 		return Result{Warnings: warns}, perr
 	case gerr != nil && werr != nil && isBrokenPipe(gerr):
-		// With small archives, gzip may first write to rclone when it closes.
-		return Result{Warnings: warns}, fmt.Errorf("rclone rcat failed: %v: %s (gzip: %v)", werr, strings.TrimSpace(errb.String()), gerr)
+		// With small archives, the first write to rclone happens when the buffer is flushed.
+		return Result{Warnings: warns}, fmt.Errorf("%w (gzip: %v)", rclone.NewCmdError("rcat", werr, errb.String()), gerr)
 	case gerr != nil:
 		return Result{Warnings: warns}, gerr
 	case werr != nil:
-		return Result{Warnings: warns}, fmt.Errorf("rclone rcat failed: %v: %s", werr, strings.TrimSpace(errb.String()))
+		return Result{Warnings: warns}, rclone.NewCmdError("rcat", werr, errb.String())
 	}
 	return Result{
 		Size: comp.n.Load(), RawSize: raw.n.Load(), SHA256: hex.EncodeToString(h.Sum(nil)),
@@ -166,7 +172,7 @@ func TarProducer(o TarOpts) Producer {
 		if errors.As(err, &ee) && ee.ExitCode() == 1 {
 			return []string{"FILES_CHANGED_DURING_BACKUP: " + firstLines(errb.String(), 5)}, nil
 		}
-		return nil, fmt.Errorf("tar failed: %v: %s", err, firstLines(errb.String(), 5))
+		return nil, fmt.Errorf("tar failed: %w: %s", err, firstLines(errb.String(), 5))
 	}
 }
 
@@ -240,34 +246,13 @@ func CmdProducer(name string, args ...string) Producer {
 		errb := sysutil.NewLimitedBuffer(4096)
 		cmd.Stderr = errb
 		if err := cmd.Run(); err != nil {
-			return nil, fmt.Errorf("%s failed: %v: %s", name, err, firstLines(errb.String(), 3))
+			return nil, fmt.Errorf("%s failed: %w: %s", name, err, firstLines(errb.String(), 3))
 		}
 		return nil, nil
 	}
 }
 
-// ---- helpers ----
-
-// SHA256Reader hashes everything from r and returns (hex, bytes).
-func SHA256Reader(r io.Reader) (string, int64, error) {
-	h := sha256.New()
-	n, err := io.Copy(h, r)
-	return hex.EncodeToString(h.Sum(nil)), n, err
-}
-
 // CleanRel converts an absolute path into a tar-relative name (no leading slash).
 func CleanRel(abs string) string {
 	return strings.TrimPrefix(filepath.Clean(abs), "/")
-}
-
-// GzipHeaderLevel inspects a gzip stream header: returns the XFL byte (2=best, 4=fastest).
-func GzipHeaderLevel(r io.Reader) (byte, error) {
-	var hdr [10]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return 0, err
-	}
-	if hdr[0] != 0x1f || hdr[1] != 0x8b {
-		return 0, errors.New("not gzip")
-	}
-	return hdr[8], nil
 }

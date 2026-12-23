@@ -249,18 +249,21 @@ func envOrFile(ctx context.Context, e *Env, c *dockerx.Container, name string) (
 	return "", ""
 }
 
+// applyOverride returns a copy of the configured override with its password_file resolved. The
+// configuration itself is never changed: it is hashed into the manifest and can be archived.
 func applyOverride(ctx context.Context, e *Env, in *Instance) *config.DBOverride {
-	ov := e.Cfg.Override(in.C.Name)
-	if ov == nil {
+	configured := e.Cfg.Override(in.C.Name)
+	if configured == nil {
 		return nil
 	}
+	ov := *configured
 	if ov.PasswordFile != "" && ov.Password == "" {
 		if v, err := e.D.ReadFile(ctx, in.C.Name, ov.PasswordFile); err == nil {
 			ov.Password = v
 		}
 	}
 	e.registerSecret(ov.Password)
-	return ov
+	return &ov
 }
 
 // AppDependencies parses typical application variables (DATABASE_URL, DB_HOST, MONGODB_URI ...)

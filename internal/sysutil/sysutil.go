@@ -3,6 +3,7 @@ package sysutil
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -52,6 +53,21 @@ func (l *Lock) Release() {
 	if l != nil && l.f != nil {
 		_ = syscall.Flock(int(l.f.Fd()), syscall.LOCK_UN)
 		l.f.Close()
+	}
+}
+
+// Sleep waits for d or until ctx is canceled, whichever comes first.
+func Sleep(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil || d <= 0 {
+		return err
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -187,7 +203,7 @@ func (t *Tmp) Create(prefix string) (*File, error) {
 	return &File{File: f, t: t}, nil
 }
 
-// Sync records the current on-disk size in the peak statistics.
+// Track records the current on-disk size in the peak statistics.
 func (f *File) Track() {
 	st, err := f.Stat()
 	if err != nil {
@@ -256,20 +272,10 @@ func (l *Logger) AddSecret(s string) {
 }
 
 // Printf writes an informational line.
-func (l *Logger) Printf(format string, a ...any) { l.writeLine("", format, a...) }
-
-// Logf is an alias of Printf, kept for call sites that prefer the shorter name.
-func (l *Logger) Logf(format string, a ...any) { l.writeLine("", format, a...) }
-
-// Warnf writes a line prefixed with "WARN: ".
-func (l *Logger) Warnf(format string, a ...any) { l.writeLine("WARN: ", format, a...) }
-
-// Errorf writes a line prefixed with "ERROR: ".
-func (l *Logger) Errorf(format string, a ...any) { l.writeLine("ERROR: ", format, a...) }
-
-// writeLine redacts and appends one line; it is nil-safe and never panics on a
-// logger without a path (stderr only).
-func (l *Logger) writeLine(prefix, format string, a ...any) {
+//
+// It redacts and appends one line; it is nil-safe and never panics on a logger without a path
+// (stderr only).
+func (l *Logger) Printf(format string, a ...any) {
 	if l == nil {
 		return
 	}
@@ -284,8 +290,8 @@ func (l *Logger) writeLine(prefix, format string, a ...any) {
 		b = bytes.ReplaceAll(b, s, []byte("***"))
 	}
 	stamp := time.Now().Format("2006-01-02T15:04:05Z07:00")
-	full := make([]byte, 0, len(stamp)+len(prefix)+len(b)+2)
-	full = append(full, stamp+" "+prefix...)
+	full := make([]byte, 0, len(stamp)+len(b)+2)
+	full = append(full, stamp+" "...)
 	full = append(full, b...)
 	full = append(full, '\n')
 	if !l.Quiet && l.out != nil {

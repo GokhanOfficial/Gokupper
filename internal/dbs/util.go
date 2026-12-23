@@ -2,6 +2,7 @@ package dbs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -12,13 +13,30 @@ import (
 	"gokupper/internal/sysutil"
 )
 
+// AuthFailed reports whether err is a client tool whose credentials the server refused. It looks
+// for the messages of the supported engines instead of a bare "auth", which also occurs in
+// database and table names.
+func AuthFailed(err error) bool {
+	var ee *dockerx.ExecError
+	if !errors.As(err, &ee) {
+		return false
+	}
+	m := strings.ToLower(ee.Stderr)
+	for _, s := range []string{"authentication failed", "authentication required", "no password supplied", "access denied for user", "auth error", "noauth", "wrongpass"} {
+		if strings.Contains(m, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // runTo runs cmd with stdout streamed to w (no buffering of dumps) and bounded stderr.
 func runTo(cmd *exec.Cmd, w io.Writer, secrets ...string) error {
 	cmd.Stdout = w
 	eb := sysutil.NewLimitedBuffer(4096)
 	cmd.Stderr = eb
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s: %v: %s", cmd.Args[len(cmd.Args)-1], err, scrub(eb.String(), secrets))
+		return &dockerx.ExecError{Tool: cmd.Args[len(cmd.Args)-1], Err: err, Stderr: scrub(eb.String(), secrets)}
 	}
 	return nil
 }
@@ -29,7 +47,7 @@ func runIn(cmd *exec.Cmd, r io.Reader, secrets ...string) error {
 	cmd.Stderr = eb
 	cmd.Stdout = eb
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("restore: %v: %s", err, scrub(eb.String(), secrets))
+		return &dockerx.ExecError{Tool: "restore", Err: err, Stderr: scrub(eb.String(), secrets)}
 	}
 	return nil
 }
@@ -54,15 +72,6 @@ func lines(b []byte) []string {
 		}
 	}
 	return out
-}
-
-func firstNonEmpty(v ...string) string {
-	for _, s := range v {
-		if s != "" {
-			return s
-		}
-	}
-	return ""
 }
 
 func uniq(v []string) []string {

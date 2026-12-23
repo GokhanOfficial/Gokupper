@@ -1,6 +1,7 @@
 package dbs
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -32,7 +33,7 @@ func mongoURI(in *Instance, port string) string {
 	if in.Creds.User == "" {
 		return "mongodb://" + host + "/?directConnection=true"
 	}
-	auth := firstNonEmpty(in.Creds.AuthDB, "admin")
+	auth := cmp.Or(in.Creds.AuthDB, "admin")
 	return "mongodb://" + encodeURIUserinfo(in.Creds.User) + ":" + encodeURIUserinfo(in.Creds.Password) + "@" + host +
 		"/?authSource=" + encodeURIUserinfo(auth) + "&directConnection=true"
 }
@@ -96,7 +97,7 @@ func (m mongoAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 	u, o1 := envOrFile(ctx, e, in.C, "MONGO_INITDB_ROOT_USERNAME")
 	p, o2 := envOrFile(ctx, e, in.C, "MONGO_INITDB_ROOT_PASSWORD")
 	if u != "" {
-		cands = append(cands, cand{u, p, "admin", firstNonEmpty(o2, o1)})
+		cands = append(cands, cand{u, p, "admin", cmp.Or(o2, o1)})
 	}
 	cands = append(cands, cand{"", "", "", "no-auth"})
 	for _, c := range cands {
@@ -166,7 +167,7 @@ func (m mongoAdapter) Occupied(ctx context.Context, e *Env, in *Instance, db DBI
 	if db.Name == "admin" {
 		// A new server already has system.version and, with authentication, the root user this
 		// restore connects as. Any other account would be overwritten by the dumped one.
-		self, _ := json.Marshal(firstNonEmpty(in.Creds.AuthDB, "admin") + "." + in.Creds.User)
+		self, _ := json.Marshal(cmp.Or(in.Creds.AuthDB, "admin") + "." + in.Creds.User)
 		js = `var d=db.getSiblingDB("admin"); print(d.getCollectionNames().filter(function(c){return c.indexOf("system.")!==0}).length` +
 			`+d.getCollection("system.users").find({_id:{$ne:` + string(self) + `}}).toArray().length` +
 			`+d.getCollection("system.roles").find({}).toArray().length)`

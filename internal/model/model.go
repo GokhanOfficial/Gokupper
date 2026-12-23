@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// Source states (see PROMPT §4).
+// Source states.
 const (
 	StateDetected       = "detected"
 	StateProtected      = "protected"
@@ -34,6 +34,15 @@ const (
 	KindFiles           = "files"
 	KindImage           = "image"
 )
+
+// IsDatabase reports whether kind is the dump of a database server (SQLite files are not).
+func IsDatabase(kind string) bool {
+	switch kind {
+	case KindPostgres, KindPostgresGlobals, KindMongo, KindMySQL, KindMySQLUsers, KindRedis:
+		return true
+	}
+	return false
+}
 
 // Source is one logical unit that gets its own tar.gz archive.
 type Source struct {
@@ -104,7 +113,7 @@ type SourceResult struct {
 	Code    string         `json:"code,omitempty"`
 }
 
-// Manifest is the recovery manifest of one backup set (PROMPT §18).
+// Manifest is the recovery manifest of one backup set.
 type Manifest struct {
 	SchemaVersion   int            `json:"schema_version"`
 	FormatVersion   int            `json:"format_version"`

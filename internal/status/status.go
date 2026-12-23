@@ -4,10 +4,8 @@ package status
 
 import (
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
-	"sort"
 	"time"
 
 	"gokupper/internal/sysutil"
@@ -336,21 +334,8 @@ func (t *Tracker) SetRetention(ok bool) error {
 	})
 }
 
-// SortedCodes is a helper for human output.
-func SortedCodes(m map[string]int) []string {
-	var k []string
-	for c := range m {
-		k = append(k, c)
-	}
-	sort.Strings(k)
-	return k
-}
-
-var ErrNoStatus = errors.New("no status")
-
 // P helpers for pointer fields.
-func PInt(v int) *int              { return &v }
-func PInt64(v int64) *int64        { return &v }
-func PFloat(v float64) *float64    { return &v }
-func PBool(v bool) *bool           { return &v }
-func PTime(v time.Time) *time.Time { return &v }
+func PInt(v int) *int           { return &v }
+func PInt64(v int64) *int64     { return &v }
+func PFloat(v float64) *float64 { return &v }
+func PBool(v bool) *bool        { return &v }

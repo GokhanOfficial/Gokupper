@@ -3,9 +3,12 @@ package dbs
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -1021,5 +1024,81 @@ func TestOccupied(t *testing.T) {
 				t.Errorf("a failed check was reported as %q", got)
 			}
 		})
+	}
+}
+
+// `docker cp -` gets the snapshot as a stream: it can be larger than the free memory.
+func TestRedisRestoreStreamsTheSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	docker := filepath.Join(dir, "docker")
+	if err := os.WriteFile(docker, []byte("#!/bin/sh\nif [ \"$1\" = cp ]; then exec tar -tvf - > '"+dir+"/listing'; fi\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const size = 256 << 20
+	rdb, err := os.Create(filepath.Join(dir, "dump.rdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rdb.Close()
+	if err := rdb.Truncate(size); err != nil { // sparse: takes no disk space
+		t.Fatal(err)
+	}
+	e := &Env{D: &dockerx.Docker{Bin: docker}, Cfg: config.Default()}
+	in := &Instance{C: &dockerx.Container{Name: "app-cache", Image: "redis:7"}, Kind: Redis}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if err := AdapterFor(Redis).RestoreDB(context.Background(), e, in, DBInfo{Name: "dataset"}, rdb); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; used > 16<<20 {
+		t.Errorf("restoring a %d MiB snapshot allocated %d MiB", size>>20, used>>20)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "listing"))
+	if err != nil || !strings.Contains(string(b), strconv.Itoa(size)) || !strings.Contains(string(b), "999/999") || !strings.Contains(string(b), "dump.rdb") {
+		t.Fatalf("docker received %q, %v", b, err)
+	}
+}
+
+type shortReader struct{ io.Reader }
+
+func (shortReader) Len() int { return 100 }
+
+func TestRedisRestoreFailsOnShortSnapshot(t *testing.T) {
+	e := fixtureDocker(t, nil, nil)
+	in := &Instance{C: &dockerx.Container{Name: "app-cache", Image: "redis:7"}, Kind: Redis}
+	if err := AdapterFor(Redis).RestoreDB(context.Background(), e, in, DBInfo{}, shortReader{strings.NewReader("REDIS")}); err == nil {
+		t.Fatal("a truncated snapshot must fail the restore")
+	}
+}
+
+func TestOverridePasswordStaysOutOfTheConfiguration(t *testing.T) {
+	docker := filepath.Join(t.TempDir(), "docker")
+	if err := os.WriteFile(docker, []byte("#!/bin/sh\necho from-file\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Databases = []config.DBOverride{{Container: "db", PasswordFile: "/run/secrets/db"}}
+	e := &Env{D: &dockerx.Docker{Bin: docker}, Cfg: cfg}
+	ov := applyOverride(context.Background(), e, &Instance{C: &dockerx.Container{Name: "db"}})
+	if ov == nil || ov.Password != "from-file" {
+		t.Fatalf("override = %+v", ov)
+	}
+	if got := cfg.Databases[0].Password; got != "" {
+		t.Fatalf("the configuration now contains the password %q", got)
+	}
+}
+
+func TestAuthFailedIgnoresNames(t *testing.T) {
+	for stderr, want := range map[string]bool{
+		`FATAL: password authentication failed for user "app"`:               true,
+		`ERROR 1045 (28000): Access denied for user 'app'@'localhost'`:       true,
+		`error parsing command line: sasl conversation error: auth error: x`: true,
+		`relation "auth_users" does not exist`:                               false,
+	} {
+		err := fmt.Errorf("wrapped: %w", &dockerx.ExecError{Tool: "pg_dump", Err: errors.New("exit status 1"), Stderr: stderr})
+		if got := AuthFailed(err); got != want {
+			t.Errorf("AuthFailed(%s) = %v", stderr, got)
+		}
 	}
 }

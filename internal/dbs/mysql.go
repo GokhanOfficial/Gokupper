@@ -1,6 +1,7 @@
 package dbs
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -70,17 +71,17 @@ func resolveMySQLConn(in *Instance, ov *config.DBOverride) (port int, socket str
 	}
 	if socket == "" {
 		toks := containerArgs(in.C)
-		socket = firstNonEmpty(sniffFlagValue(toks, "--socket", "-S"), in.C.Env["MYSQL_UNIX_PORT"])
+		socket = cmp.Or(sniffFlagValue(toks, "--socket", "-S"), in.C.Env["MYSQL_UNIX_PORT"])
 	}
 	if ov != nil && ov.Port > 0 {
 		port = validPort(ov.Port)
 	}
 	if port == 0 {
-		port = atoiPort(firstNonEmpty(in.C.Env["MYSQL_TCP_PORT"], in.C.Env["MARIADB_TCP_PORT"]))
+		port = atoiPort(cmp.Or(in.C.Env["MYSQL_TCP_PORT"], in.C.Env["MARIADB_TCP_PORT"]))
 	}
 	if port == 0 {
 		toks := containerArgs(in.C)
-		port = firstNonZero(validPort(sniffFlagInt(toks, "--port", "-P")), atoiPort(sniffFlagValue(toks, "port")))
+		port = cmp.Or(validPort(sniffFlagInt(toks, "--port", "-P")), atoiPort(sniffFlagValue(toks, "port")))
 	}
 	if port == 0 && socket == "" {
 		port = 3306
@@ -92,8 +93,6 @@ func mysqlLit(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	return "'" + strings.ReplaceAll(s, "'", `\'`) + "'"
 }
-
-func mysqlIdent(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
 
 func (m mysqlAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 	if !in.C.Running {

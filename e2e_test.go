@@ -839,3 +839,129 @@ func TestVerifyRecordsItsOwnTimestamp(t *testing.T) {
 		t.Fatalf("status after verify: %v", g)
 	}
 }
+
+// Ctrl+C used to be followed by the full retry schedule of every remaining source.
+func TestInterruptedRestoreStopsAndResumes(t *testing.T) {
+	w := newWorld(t)
+	if out, err := w.run("backup"); err != nil {
+		t.Fatal(out)
+	}
+	w.configure(func(cfg map[string]any) {
+		cfg["timeouts"] = map[string]any{"archive_seconds": 600, "retries": 2, "backoff_seconds": 60}
+	})
+	real, err := exec.LookPath("rclone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	flag := filepath.Join(w.root, "downloading")
+	w.stubTool("rclone", `#!/bin/sh
+if [ -e '`+w.root+`/offline' ] && [ "$1" = cat ]; then
+    case "$2" in *.tar.gz) touch '`+flag+`'; echo 'connection reset' >&2; exit 1 ;; esac
+fi
+exec '`+real+`' "$@"
+`)
+	if err := os.WriteFile(filepath.Join(w.root, "offline"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(w.root, "restored")
+	args := []string{"restore", "--files-only", "--yes", "--root", dest}
+	cmd := exec.Command(bin, args...)
+	cmd.Env = append(os.Environ(), "GOKUPPER_HOME="+w.home)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(flag); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			cmd.Process.Kill()
+			t.Fatalf("no download started: %s", out.String())
+		}
+	}
+	cmd.Process.Signal(syscall.SIGINT)
+	start := time.Now()
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("an interrupted restore must fail")
+	}
+	if d := time.Since(start); d > 30*time.Second {
+		t.Errorf("the restore took %s to stop", d)
+	}
+	if !strings.Contains(out.String(), "--resume") {
+		t.Errorf("no hint how to continue: %s", out.String())
+	}
+	if err := os.Remove(filepath.Join(w.root, "offline")); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := w.run(append(args, "--resume")...); err != nil {
+		t.Fatalf("resume failed: %s", out)
+	}
+	if b, _ := os.ReadFile(dest + w.data + "/projects/beta/b.txt"); string(b) != "beta" {
+		t.Error("the remaining sources were not restored")
+	}
+}
+
+func TestListMarksTheSetARestoreWouldPick(t *testing.T) {
+	w := newWorld(t)
+	for range 2 {
+		if out, err := w.run("backup"); err != nil {
+			t.Fatal(out)
+		}
+	}
+	sets := w.sets()
+	if len(sets) != 1 { // the default retention keeps one set per day
+		t.Fatalf("sets = %v", sets)
+	}
+	latest := w.latest()
+	if out, err := w.run("backup", "--source", w.sourceID("beta")); err != nil {
+		t.Fatal(out)
+	}
+	check := func(want string) {
+		t.Helper()
+		out, err := w.run("list")
+		if err != nil {
+			t.Fatalf("list: %v\n%s", err, out)
+		}
+		for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
+			if strings.HasPrefix(l, latest) != strings.HasSuffix(l, want) || strings.HasPrefix(l, latest) == strings.HasSuffix(l, "[partial]") {
+				t.Errorf("unexpected line %q, want %q for the full set", l, want)
+			}
+		}
+	}
+	check("<- latest")
+	// Without latest.json, a restore scans for the newest valid set.
+	if err := os.Remove(w.remote + "/gokupper/latest.json"); err != nil {
+		t.Fatal(err)
+	}
+	check("<- latest")
+	if out, err := w.run("verify", "--quick"); err != nil || !strings.Contains(out, latest) {
+		t.Errorf("verify --quick: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(w.remote+"/gokupper/sets/"+latest+"/manifest.json", []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("manifest checksum mismatch")
+}
+
+func (w *world) sourceID(name string) string {
+	w.t.Helper()
+	out, err := w.run("discover", "--json")
+	if err != nil {
+		w.t.Fatal(out)
+	}
+	var doc struct {
+		Sources []struct{ ID, Kind, Name string }
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		w.t.Fatal(err)
+	}
+	for _, s := range doc.Sources {
+		if s.Kind == "project" && s.Name == name {
+			return s.ID
+		}
+	}
+	w.t.Fatalf("no project %s in %s", name, out)
+	return ""
+}

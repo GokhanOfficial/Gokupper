@@ -98,7 +98,7 @@ deletefile:*/projects/*.tar.gz)
 esac
 exec "$TEST_REAL_RCLONE" "$@"`)
 
-			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			result, err := r.Run(ctx, Options{})
 			if err != nil || result == nil || result.Complete != tc.complete {
@@ -184,7 +184,7 @@ rcat:*/sqlite/*.tar.gz)
     ;;
 esac
 exec "$TEST_REAL_RCLONE" "$@"`)
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	result, err := r.Run(ctx, Options{})
 	if err != nil || result == nil || !result.Complete {

@@ -172,17 +172,14 @@ func (r *Runner) fillStorage(ctx context.Context, total int64) {
 	if ents, err := r.RC.List(ctx, "", true); err == nil {
 		var bytes int64
 		arch := 0
-		for _, e := range ents {
-			if !e.IsDir {
-				bytes += e.Size
-				if strings.HasSuffix(e.Name, ".tar.gz") && strings.HasPrefix(e.Path, repo.SetsDir+"/") {
-					arch++
-				}
+		for path, size := range repo.Sizes(ents) {
+			bytes += size
+			if strings.HasSuffix(path, ".tar.gz") && strings.HasPrefix(path, repo.SetsDir+"/") {
+				arch++
 			}
 		}
 		st.GokupperBytes, st.ArchivesTotal = &bytes, &arch
-	}
-	if sets, err := r.Repo.ListSets(ctx); err == nil {
+		sets := repo.SetsIn(ents, false)
 		total, comp := len(sets), 0
 		var oldest, newest *time.Time
 		for _, s := range sets {

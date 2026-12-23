@@ -33,9 +33,7 @@ const (
 	apiVersionHeader          = "2022-11-28"
 )
 
-// BuildVersion is the agent version used in the default User-Agent. A release
-// build may override it with -ldflags "-X gokupper/internal/update.BuildVersion=1.2.3".
-var BuildVersion = "dev"
+const defaultUserAgent = "gokupper"
 
 var (
 	// ErrUntrustedRedirect rejects a redirect hop that leaves HTTPS or an allowed host.
@@ -127,7 +125,7 @@ func NewClient() *Client {
 		APIBase:       DefaultAPIBase,
 		RequireTLS:    true,
 		AllowedHosts:  append([]string(nil), defaultAllowedHosts...),
-		UserAgent:     "gokupper/" + BuildVersion,
+		UserAgent:     defaultUserAgent,
 		MaxAssetBytes: DefaultMaxAssetBytes,
 		HTTP:          &http.Client{Timeout: 60 * time.Second},
 	}
@@ -151,7 +149,7 @@ func (c *Client) userAgent() string {
 	if c != nil && c.UserAgent != "" {
 		return c.UserAgent
 	}
-	return "gokupper/" + BuildVersion
+	return defaultUserAgent
 }
 
 // hopTransport enforces the redirect/host policy and the token scope on every

@@ -3,6 +3,7 @@ package repo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -192,9 +193,9 @@ func TestResolveLatestAvailableFallsBackFromLostArchiveOrMarker(t *testing.T) {
 			if err := os.Remove(filepath.Join(dir, missing)); err != nil {
 				t.Fatal(err)
 			}
-			id, _, warning, err := r.ResolveLatestAvailable(ctx)
-			if err != nil || id != older.ID || warning == "" {
-				t.Fatalf("want older set %s and warning, got %s, %q, %v", older.ID, id, warning, err)
+			m, _, warning, err := r.ResolveLatestAvailable(ctx)
+			if err != nil || m.SetID != older.ID || warning == "" {
+				t.Fatalf("want older set %s and warning, got %+v, %q, %v", older.ID, m, warning, err)
 			}
 			_, _, err = r.LoadManifest(ctx, newer.ID)
 			if missing == MarkerName && (err == nil || !strings.Contains(err.Error(), "ownership marker")) {
@@ -212,9 +213,6 @@ func TestSetPathForSeparatesPartialSets(t *testing.T) {
 	if got := SetPathFor(id, true); got != PartialDir+"/"+id {
 		t.Fatalf("partial set path = %q", got)
 	}
-	if !IsPartialPath(SetPathFor(id, true)) || IsPartialPath(SetPathFor(id, false)) {
-		t.Fatal("IsPartialPath does not recognize partial paths")
-	}
 }
 
 func TestPartialSetsResolveListAndLoad(t *testing.T) {
@@ -224,11 +222,8 @@ func TestPartialSetsResolveListAndLoad(t *testing.T) {
 	writeCompleteSet(t, root, full)
 	writeCompleteSetAt(t, root, SetPathFor(partial.ID, true), partial)
 
-	if base, err := r.SetBase(ctx, full.ID); err != nil || base != SetPath(full.ID) {
-		t.Fatalf("full set base = %q, %v", base, err)
-	}
-	if base, err := r.SetBase(ctx, partial.ID); err != nil || base != SetPathFor(partial.ID, true) {
-		t.Fatalf("partial set base = %q, %v", base, err)
+	if m, _, err := r.LoadManifest(ctx, full.ID); err != nil || m.SetID != full.ID {
+		t.Fatalf("full set manifest = %+v, %v", m, err)
 	}
 	if m, _, err := r.LoadManifest(ctx, partial.ID); err != nil || m.SetID != partial.ID {
 		t.Fatalf("partial set manifest = %+v, %v", m, err)
@@ -242,10 +237,10 @@ func TestPartialSetsResolveListAndLoad(t *testing.T) {
 		t.Fatalf("ListPartialSets = %+v, %v", psets, err)
 	}
 	// A partial set must never become latest.
-	if id, _, _, err := r.ResolveLatest(ctx); err != nil || id != full.ID {
-		t.Fatalf("ResolveLatest picked %q, %v", id, err)
+	if m, _, _, err := r.ResolveLatest(ctx); err != nil || m.SetID != full.ID {
+		t.Fatalf("ResolveLatest picked %+v, %v", m, err)
 	}
-	if _, err := r.SetBase(ctx, set(11, true).ID); err == nil {
+	if _, _, err := r.LoadManifest(ctx, set(11, true).ID); !errors.Is(err, rclone.ErrNotFound) {
 		t.Fatal("unknown set must not resolve")
 	}
 }

@@ -153,16 +153,6 @@ func (f *fakeRelease) downloadHits() int {
 	return n
 }
 
-func (f *fakeRelease) totalHits() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	n := 0
-	for _, c := range f.hits {
-		n += c
-	}
-	return n
-}
-
 // fakeBinary returns a shell script that prints the gokupper version banner.
 func fakeBinary(version string) []byte {
 	return []byte("#!/bin/sh\necho \"gokupper " + version + "\"\n")

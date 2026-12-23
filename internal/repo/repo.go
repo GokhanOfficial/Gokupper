@@ -9,7 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"hash"
+	"maps"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -33,8 +38,15 @@ const (
 	setIDEntropyBytes  = 16
 )
 
+// ErrVerification marks remote data that is missing or differs from what was uploaded.
+var ErrVerification = errors.New("verification failed")
+
 // Repo is the remote repository handle.
-type Repo struct{ RC *rclone.Client }
+type Repo struct {
+	RC *rclone.Client
+	// TmpDir holds the commit documents while they are read; "" uses the system default.
+	TmpDir string
+}
 
 // NewSetID adds independent entropy so even overlapping writers get distinct set paths.
 func NewSetID(t time.Time) (string, error) {
@@ -53,11 +65,6 @@ func SetPathFor(id string, partial bool) string {
 		return PartialDir + "/" + id
 	}
 	return SetPath(id)
-}
-
-// IsPartialPath reports whether base points into PartialDir.
-func IsPartialPath(base string) bool {
-	return strings.HasPrefix(base, PartialDir+"/")
 }
 
 // ParseSetID accepts current IDs and the original second-precision format.
@@ -105,107 +112,133 @@ type SetInfo struct {
 	Partial  bool // listed from PartialDir (backup --source), not from SetsDir
 }
 
-func (r *Repo) PutJSON(ctx context.Context, rel string, v any) ([]byte, error) {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return b, r.RC.PutBytes(ctx, rel, b)
-}
-
 func (r *Repo) ListSets(ctx context.Context) ([]SetInfo, error) {
-	return r.listSetsIn(ctx, SetsDir, false)
+	sets, _, err := r.listSetsIn(ctx, false, false)
+	return sets, err
 }
 
 // ListPartialSets lists the partial sets written by `backup --source`. They are kept apart from
 // main sets so `latest.json` and restore never pick one up, but they are still real sets:
 // restorable, verifiable, listable and subject to retention.
 func (r *Repo) ListPartialSets(ctx context.Context) ([]SetInfo, error) {
-	return r.listSetsIn(ctx, PartialDir, true)
+	sets, _, err := r.listSetsIn(ctx, true, false)
+	return sets, err
 }
 
-func (r *Repo) listSetsIn(ctx context.Context, dir string, partial bool) ([]SetInfo, error) {
-	ents, err := r.RC.List(ctx, dir, false)
+// listSetsIn lists all full or partial sets with one rclone call. With archives, the listing goes
+// all the way down and sizes maps every object, by its path in the repository, to its size.
+func (r *Repo) listSetsIn(ctx context.Context, partial, archives bool) (sets []SetInfo, sizes map[string]int64, err error) {
+	dir := SetsDir
+	if partial {
+		dir = PartialDir
+	}
+	var ents []rclone.Entry
+	if archives {
+		ents, err = r.RC.List(ctx, dir, true)
+	} else {
+		ents, err = r.RC.ListDepth(ctx, dir, 2)
+	}
 	if errors.Is(err, rclone.ErrNotFound) {
-		return nil, nil
+		// Either there is no such directory yet, or one below it vanished during the listing.
+		// The latter must not look like an empty repository.
+		top, terr := r.RC.List(ctx, dir, false)
+		switch {
+		case errors.Is(terr, rclone.ErrNotFound), terr == nil && len(top) == 0:
+			return nil, nil, nil
+		case terr != nil:
+			return nil, nil, terr
+		}
+		return nil, nil, fmt.Errorf("%s/ changed while it was listed; try again", dir)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var out []SetInfo
+	for i := range ents {
+		ents[i].Path = dir + "/" + ents[i].Path
+	}
+	return SetsIn(ents, partial), Sizes(ents), nil
+}
+
+// SetsIn extracts the full or partial sets, oldest first, from a listing whose paths are relative
+// to the repository. Directories that Gokupper did not create are ignored.
+func SetsIn(ents []rclone.Entry, partial bool) []SetInfo {
+	found := map[string]*SetInfo{}
 	for _, e := range ents {
-		if !e.IsDir {
+		dir, rest, _ := strings.Cut(e.Path, "/")
+		if (partial && dir != PartialDir) || (!partial && dir != SetsDir) {
 			continue
 		}
-		t, ok := ParseSetID(e.Name)
-		if !ok {
-			continue // foreign directory: never touched
+		id, file, below := strings.Cut(rest, "/")
+		t, ok := ParseSetID(id)
+		if !ok || (!below && !e.IsDir) {
+			continue // foreign entry: never touched
 		}
-		si := SetInfo{ID: e.Name, Time: t, Partial: partial}
-		files, err := r.RC.List(ctx, SetPathFor(e.Name, partial), false)
-		if err != nil && !errors.Is(err, rclone.ErrNotFound) {
-			return nil, err
+		si := found[id]
+		if si == nil {
+			si = &SetInfo{ID: id, Time: t, Partial: partial}
+			found[id] = si
 		}
-		for _, f := range files {
-			if f.IsDir {
-				continue
-			}
-			switch f.Name {
-			case MarkerName:
-				si.Marker = true
-			case CompleteName:
-				si.Complete = true
-			}
+		if e.IsDir {
+			continue
 		}
-		out = append(out, si)
+		switch file {
+		case MarkerName:
+			si.Marker = true
+		case CompleteName:
+			si.Complete = true
+		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Time.Equal(out[j].Time) {
-			return out[i].ID < out[j].ID
-		}
-		return out[i].Time.Before(out[j].Time)
-	})
-	return out, nil
+	var out []SetInfo
+	for _, si := range found {
+		out = append(out, *si)
+	}
+	sortSetsByTime(out)
+	return out
 }
 
-// SetBase resolves where a set actually lives: sets/<id> first, partial/<id> as a fallback.
-// Restore and verify use it so both full and partial sets resolve without special cases.
-func (r *Repo) SetBase(ctx context.Context, id string) (string, error) {
-	return r.resolveSetBase(ctx, id)
+// Sizes maps the path of every file in a listing to its size.
+func Sizes(ents []rclone.Entry) map[string]int64 {
+	sizes := make(map[string]int64, len(ents))
+	for _, e := range ents {
+		if !e.IsDir {
+			sizes[e.Path] = e.Size
+		}
+	}
+	return sizes
 }
 
-func (r *Repo) resolveSetBase(ctx context.Context, id string) (string, error) {
-	if _, ok := ParseSetID(id); !ok {
-		return "", fmt.Errorf("invalid backup set ID %q", id)
-	}
-	err := r.checkMarkerAt(ctx, id, SetPath(id))
-	if err == nil {
-		return SetPath(id), nil
-	}
-	if !errors.Is(err, rclone.ErrNotFound) {
-		return "", err
-	}
-	err = r.checkMarkerAt(ctx, id, SetPathFor(id, true))
-	if err == nil {
-		return SetPathFor(id, true), nil
-	}
-	if !errors.Is(err, rclone.ErrNotFound) {
-		return "", err
-	}
-	return "", fmt.Errorf("set %s: ownership marker: %w", id, rclone.ErrNotFound)
-}
-
-func (r *Repo) checkMarker(ctx context.Context, id string) error {
-	return r.checkMarkerAt(ctx, id, SetPath(id))
-}
-
-func (r *Repo) checkMarkerAt(ctx context.Context, id, base string) error {
-	if _, ok := ParseSetID(id); !ok {
-		return fmt.Errorf("invalid backup set ID %q", id)
-	}
-	b, err := r.RC.GetBytes(ctx, base+"/"+MarkerName)
+// withDocuments downloads small files (paths relative to the repository) with a single rclone
+// process and calls fn while they exist locally. doc returns nil for a missing file.
+func (r *Repo) withDocuments(ctx context.Context, paths []string, fn func(doc func(path string) []byte) error) error {
+	dir, err := os.MkdirTemp(r.TmpDir, "docs-*") // 0700: manifests describe the whole server
 	if err != nil {
-		return fmt.Errorf("set %s: ownership marker: %w", id, err)
+		return err
+	}
+	defer os.RemoveAll(dir)
+	if err := r.RC.CopyTo(ctx, "", paths, dir); err != nil {
+		return err
+	}
+	var readErr error
+	err = fn(func(p string) []byte {
+		b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			readErr = err
+		}
+		return b
+	})
+	if _, serr := os.Stat(dir); serr != nil {
+		readErr = serr // files that looked missing were removed locally
+	}
+	if readErr != nil {
+		return fmt.Errorf("read downloaded documents: %w", readErr)
+	}
+	return err
+}
+
+// checkMarker validates the ownership marker of the set stored at base.
+func checkMarker(b []byte, id string) error {
+	if b == nil {
+		return fmt.Errorf("set %s: ownership marker: %w", id, rclone.ErrNotFound)
 	}
 	var marker Marker
 	if err := json.Unmarshal(b, &marker); err != nil || marker.SetID != id || !strings.HasPrefix(marker.Tool, "gokupper ") {
@@ -214,180 +247,260 @@ func (r *Repo) checkMarkerAt(ctx context.Context, id, base string) error {
 	return nil
 }
 
+// checkMarkers confirms, right before a deletion, that Gokupper created every set in bases.
+func (r *Repo) checkMarkers(ctx context.Context, bases []string) error {
+	paths := make([]string, len(bases))
+	for i, base := range bases {
+		paths[i] = base + "/" + MarkerName
+	}
+	return r.withDocuments(ctx, paths, func(doc func(string) []byte) error {
+		for i, base := range bases {
+			if err := checkMarker(doc(paths[i]), path.Base(base)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Loaded is the validated content of one set, or the reason why it is not usable.
+type Loaded struct {
+	Manifest  *model.Manifest
+	Checksums *Checksums
+	Err       error
+}
+
+func commitDocuments(base string) []string {
+	return []string{base + "/" + MarkerName, base + "/" + CompleteName, base + "/" + ManifestName, base + "/" + ChecksumName}
+}
+
 // LoadManifest validates the ownership marker and commit documents of a set, full or partial.
 func (r *Repo) LoadManifest(ctx context.Context, id string) (*model.Manifest, *Checksums, error) {
-	base, err := r.SetBase(ctx, id)
-	if err != nil {
-		return nil, nil, err
+	if _, ok := ParseSetID(id); !ok {
+		return nil, nil, fmt.Errorf("invalid backup set ID %q", id)
 	}
-	cb, err := r.RC.GetBytes(ctx, base+"/"+CompleteName)
-	if err != nil {
-		return nil, nil, fmt.Errorf("set %s: complete marker: %w", id, err)
+	// sets/<id> comes first, partial/<id> is the fallback.
+	full, partial := SetPathFor(id, false), SetPathFor(id, true)
+	var l Loaded
+	err := r.withDocuments(ctx, append(commitDocuments(full), commitDocuments(partial)...), func(doc func(string) []byte) error {
+		base := full
+		if doc(full+"/"+MarkerName) == nil {
+			base = partial
+		}
+		l = loadSet(doc, id, base)
+		return l.Err
+	})
+	return l.Manifest, l.Checksums, err
+}
+
+// LoadSets is LoadManifest for many listed sets with a single rclone process. fn is called for
+// each set in order; an error from it ends the iteration.
+func (r *Repo) LoadSets(ctx context.Context, sets []SetInfo, fn func(SetInfo, Loaded) error) error {
+	var paths []string
+	for _, s := range sets {
+		paths = append(paths, commitDocuments(SetPathFor(s.ID, s.Partial))...)
+	}
+	return r.withDocuments(ctx, paths, func(doc func(string) []byte) error {
+		for _, s := range sets {
+			if err := fn(s, loadSet(doc, s.ID, SetPathFor(s.ID, s.Partial))); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func loadSet(doc func(string) []byte, id, base string) Loaded {
+	fail := func(format string, a ...any) Loaded {
+		return Loaded{Err: fmt.Errorf("set %s: "+format, append([]any{id}, a...)...)}
+	}
+	if err := checkMarker(doc(base+"/"+MarkerName), id); err != nil {
+		return Loaded{Err: err}
+	}
+	cb, mb, kb := doc(base+"/"+CompleteName), doc(base+"/"+ManifestName), doc(base+"/"+ChecksumName)
+	switch {
+	case cb == nil:
+		return fail("complete marker: %w", rclone.ErrNotFound)
+	case mb == nil:
+		return fail("manifest: %w", rclone.ErrNotFound)
+	case kb == nil:
+		return fail("checksums: %w", rclone.ErrNotFound)
 	}
 	var comp model.Complete
 	if err := json.Unmarshal(cb, &comp); err != nil || comp.SetID != id {
-		return nil, nil, fmt.Errorf("set %s: invalid complete marker", id)
+		return fail("invalid complete marker")
 	}
-	mb, err := r.RC.GetBytes(ctx, base+"/"+ManifestName)
-	if err != nil {
-		return nil, nil, fmt.Errorf("set %s: manifest: %w", id, err)
+	if Sum(mb) != comp.ManifestSHA256 {
+		return fail("manifest checksum mismatch")
 	}
-	if sum(mb) != comp.ManifestSHA256 {
-		return nil, nil, fmt.Errorf("set %s: manifest checksum mismatch", id)
-	}
-	kb, err := r.RC.GetBytes(ctx, base+"/"+ChecksumName)
-	if err != nil {
-		return nil, nil, fmt.Errorf("set %s: checksums: %w", id, err)
-	}
-	if sum(kb) != comp.ChecksumsSHA {
-		return nil, nil, fmt.Errorf("set %s: checksums.json checksum mismatch", id)
+	if Sum(kb) != comp.ChecksumsSHA {
+		return fail("checksums.json checksum mismatch")
 	}
 	var m model.Manifest
 	if err := json.Unmarshal(mb, &m); err != nil {
-		return nil, nil, err
+		return fail("manifest: %w", err)
 	}
 	var cs Checksums
 	if err := json.Unmarshal(kb, &cs); err != nil {
-		return nil, nil, err
+		return fail("checksums: %w", err)
 	}
 	if !m.Complete || m.SetID != id {
-		return nil, nil, fmt.Errorf("set %s: manifest not marked complete", id)
+		return fail("manifest not marked complete")
 	}
-	return &m, &cs, nil
+	return Loaded{Manifest: &m, Checksums: &cs}
 }
 
-func sum(b []byte) string {
+// Sum returns the hex SHA-256 of b.
+func Sum(b []byte) string {
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
 }
 
-// Sum is exported for the writer side.
-func Sum(b []byte) string { return sum(b) }
+// LatestHint returns the set latest.json points to, or "". The set must still be validated.
+func (r *Repo) LatestHint(ctx context.Context) string {
+	var l model.Latest
+	if b, err := r.RC.GetBytes(ctx, LatestName); err != nil || json.Unmarshal(b, &l) != nil {
+		return ""
+	}
+	return l.SetID
+}
 
 // ResolveLatest returns the newest valid, complete, full set. latest.json is only a hint: it is
 // re-validated; when invalid the newest valid set found by scanning is used (with a warning).
-func (r *Repo) ResolveLatest(ctx context.Context) (id string, m *model.Manifest, warn string, err error) {
+func (r *Repo) ResolveLatest(ctx context.Context) (m *model.Manifest, cs *Checksums, warn string, err error) {
 	return r.resolveLatest(ctx, false)
 }
 
 // ResolveLatestAvailable also checks archive presence and sizes before choosing a set.
 // Restore still verifies each archive's SHA-256 before using its contents.
-func (r *Repo) ResolveLatestAvailable(ctx context.Context) (id string, m *model.Manifest, warn string, err error) {
+func (r *Repo) ResolveLatestAvailable(ctx context.Context) (m *model.Manifest, cs *Checksums, warn string, err error) {
 	return r.resolveLatest(ctx, true)
 }
 
-func (r *Repo) resolveLatest(ctx context.Context, checkArchives bool) (id string, m *model.Manifest, warn string, err error) {
-	load := func(id string) (*model.Manifest, error) {
-		m, checksums, err := r.LoadManifest(ctx, id)
+func (r *Repo) resolveLatest(ctx context.Context, checkArchives bool) (m *model.Manifest, cs *Checksums, warn string, err error) {
+	load := func(id string) (*model.Manifest, *Checksums, error) {
+		m, cs, err := r.LoadManifest(ctx, id)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if m.Partial {
-			return nil, fmt.Errorf("set %s: partial backup", id)
+			return nil, nil, fmt.Errorf("set %s: partial backup", id)
 		}
 		if checkArchives {
-			if err := r.checkArchiveSizes(ctx, m, checksums); err != nil {
-				return nil, err
+			sizes, err := r.ArchiveSizes(ctx, id, false)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := checkArchiveSizes(m, cs, sizes); err != nil {
+				return nil, nil, err
 			}
 		}
-		return m, nil
+		return m, cs, nil
 	}
 
-	var invalidHint string
-	if b, e := r.RC.GetBytes(ctx, LatestName); e == nil {
-		var l model.Latest
-		if json.Unmarshal(b, &l) == nil && l.SetID != "" {
-			if mm, e2 := load(l.SetID); e2 == nil {
-				return l.SetID, mm, "", nil
-			} else {
-				invalidHint = l.SetID
-				warn = "latest.json points to an invalid set (" + e2.Error() + "); scanning for the newest valid set"
-			}
+	hint := r.LatestHint(ctx)
+	if hint != "" {
+		m, cs, err := load(hint)
+		if err == nil {
+			return m, cs, "", nil
 		}
+		warn = "latest.json points to an invalid set (" + err.Error() + "); scanning for the newest valid set"
 	}
-	sets, e := r.ListSets(ctx)
-	if e != nil {
-		return "", nil, warn, e
+	sets, err := r.ListSets(ctx)
+	if err != nil {
+		return nil, nil, warn, err
 	}
 	for i := len(sets) - 1; i >= 0; i-- {
-		if !sets[i].Complete || !sets[i].Marker || sets[i].ID == invalidHint {
+		if !sets[i].Complete || !sets[i].Marker || sets[i].ID == hint {
 			continue
 		}
-		if mm, e := load(sets[i].ID); e == nil {
-			return sets[i].ID, mm, warn, nil
+		if m, cs, err := load(sets[i].ID); err == nil {
+			return m, cs, warn, nil
 		}
 	}
-	return "", nil, warn, errors.New("no complete and valid backup set found")
+	return nil, nil, warn, errors.New("no complete and valid backup set found")
 }
 
-// checkArchiveSizes matches archive records against the checksum index and one remote listing.
-func (r *Repo) checkArchiveSizes(ctx context.Context, m *model.Manifest, cs *Checksums) error {
-	entries, err := r.RC.List(ctx, SetPath(m.SetID), true)
+// ArchiveSizes returns the size of every object of a set, by its path in the repository.
+func (r *Repo) ArchiveSizes(ctx context.Context, id string, partial bool) (map[string]int64, error) {
+	base := SetPathFor(id, partial)
+	ents, err := r.RC.List(ctx, base, true)
 	if err != nil {
-		return fmt.Errorf("set %s: listing archives: %w", m.SetID, err)
+		return nil, fmt.Errorf("set %s: listing archives: %w", id, err)
 	}
-	sizes := make(map[string]int64, len(entries))
-	for _, entry := range entries {
-		if !entry.IsDir {
-			sizes[entry.Path] = entry.Size
-		}
+	for i := range ents {
+		ents[i].Path = base + "/" + ents[i].Path
 	}
+	return Sizes(ents), nil
+}
+
+// CheckArchive compares one archive record with the checksum index and the remote listing.
+func CheckArchive(m *model.Manifest, cs *Checksums, sizes map[string]int64, a *model.ArchiveRecord) error {
+	if sum, ok := cs.Files[a.Path]; !ok || sum.Size != a.Size || sum.SHA256 != a.SHA256 {
+		return fmt.Errorf("checksums.json disagrees with manifest for %s", a.Path)
+	}
+	size, ok := sizes[SetPathFor(m.SetID, m.Partial)+"/"+a.Path]
+	if !ok {
+		return fmt.Errorf("archive %s missing in remote", a.Path)
+	}
+	if size != a.Size {
+		return fmt.Errorf("archive %s has wrong size (%d != %d)", a.Path, size, a.Size)
+	}
+	return nil
+}
+
+func checkArchiveSizes(m *model.Manifest, cs *Checksums, sizes map[string]int64) error {
 	for _, result := range m.Results {
-		archive := result.Archive
-		if archive == nil {
+		if result.Archive == nil {
 			continue
 		}
-		checksum, ok := cs.Files[archive.Path]
-		if !ok || checksum.Size != archive.Size || checksum.SHA256 != archive.SHA256 {
-			return fmt.Errorf("set %s: checksums.json disagrees with manifest for %s", m.SetID, archive.Path)
-		}
-		size, ok := sizes[archive.Path]
-		if !ok {
-			return fmt.Errorf("set %s: archive %s missing in remote", m.SetID, archive.Path)
-		}
-		if size != archive.Size {
-			return fmt.Errorf("set %s: archive %s has wrong size (%d != %d)", m.SetID, archive.Path, size, archive.Size)
+		if err := CheckArchive(m, cs, sizes, result.Archive); err != nil {
+			return fmt.Errorf("set %s: %w", m.SetID, err)
 		}
 	}
 	return nil
 }
 
 // VerifyRemote checks size and SHA-256 of an uploaded archive. It prefers the backend hash;
-// otherwise it re-reads the object through `rclone cat` (no second local copy).
+// otherwise it re-reads the object through `rclone cat` (no second local copy). A read that breaks
+// off is repeated on its own, because the uploaded archive is probably fine.
 func (r *Repo) VerifyRemote(ctx context.Context, rel string, size int64, want string) (mode string, err error) {
-	ent, err := r.RC.Stat(ctx, rel)
-	if err != nil {
-		return "", fmt.Errorf("remote object missing: %w", err)
-	}
-	if ent.Size != size {
-		return "", fmt.Errorf("size mismatch: remote %d, expected %d", ent.Size, size)
-	}
-	if got, ok, herr := r.RC.Sha256(ctx, rel); herr == nil && ok {
+	got, ok, err := r.RC.Sha256(ctx, rel)
+	switch {
+	case errors.Is(err, rclone.ErrNotFound):
+		return "", fmt.Errorf("%w: remote object missing: %w", ErrVerification, err)
+	case err == nil && ok:
 		if got != want {
-			return "", fmt.Errorf("sha256 mismatch (backend hash)")
+			return "", fmt.Errorf("%w: sha256 mismatch (backend hash)", ErrVerification)
 		}
 		return "backend-sha256", nil
 	}
-	pr, pw := io.Pipe()
-	errc := make(chan error, 1)
-	go func() {
-		e := r.RC.Cat(ctx, rel, pw)
-		pw.CloseWithError(e)
-		errc <- e
-	}()
-	h := sha256.New()
-	n, cerr := io.Copy(h, pr)
-	pr.Close()
-	if e := <-errc; e != nil {
-		return "", e
-	}
-	if cerr != nil {
-		return "", cerr
-	}
-	if n != size || hex.EncodeToString(h.Sum(nil)) != want {
-		return "", fmt.Errorf("sha256 mismatch (re-read)")
+	var h hashCounter
+	err = r.RC.Retry(ctx, func() error {
+		h = hashCounter{Hash: sha256.New()}
+		return r.RC.Cat(ctx, rel, &h)
+	})
+	switch {
+	case errors.Is(err, rclone.ErrNotFound):
+		return "", fmt.Errorf("%w: remote object missing: %w", ErrVerification, err)
+	case err != nil:
+		return "", fmt.Errorf("%w: %w", ErrVerification, err)
+	case h.n != size:
+		return "", fmt.Errorf("%w: size mismatch: remote %d, expected %d", ErrVerification, h.n, size)
+	case hex.EncodeToString(h.Sum(nil)) != want:
+		return "", fmt.Errorf("%w: sha256 mismatch (re-read)", ErrVerification)
 	}
 	return "reread-sha256", nil
+}
+
+type hashCounter struct {
+	hash.Hash
+	n int64
+}
+
+func (h *hashCounter) Write(p []byte) (int, error) {
+	h.n += int64(len(p))
+	return h.Hash.Write(p)
 }
 
 // ---- retention (GFS) ----
@@ -571,7 +684,7 @@ func incompletePruneReasons(incomplete []SetInfo, ret config.Retention, now time
 // ApplyRetention checks the sets that justify a deletion before purging expired sets. Both full
 // sets and partial sets are pruned; a kept set that fails validation blocks every deletion.
 func (r *Repo) ApplyRetention(ctx context.Context, ret config.Retention, dry bool, logf func(string, ...any)) (Plan, error) {
-	sets, err := r.ListSets(ctx)
+	sets, sizes, err := r.listSetsIn(ctx, false, true)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -589,69 +702,70 @@ func (r *Repo) ApplyRetention(ctx context.Context, ret config.Retention, dry boo
 	if len(plan.Delete) == 0 && len(plan.PartialDelete) == 0 {
 		return plan, nil
 	}
-	complete := make(map[string]bool, len(sets))
-	for _, s := range sets {
-		complete[s.ID] = s.Marker && s.Complete
+	keep := map[string]bool{}
+	for _, id := range append(slices.Clone(plan.Keep), plan.PartialKeep...) {
+		keep[id] = true
 	}
-	partialComplete := make(map[string]bool, len(partials))
-	for _, s := range partials {
-		partialComplete[s.ID] = s.Marker && s.Complete
-	}
-	for _, id := range plan.Keep {
-		if !complete[id] {
-			continue
+	var kept []SetInfo
+	for _, s := range append(slices.Clone(sets), partials...) {
+		if keep[s.ID] && s.Marker && s.Complete {
+			kept = append(kept, s)
 		}
-		m, cs, err := r.LoadManifest(ctx, id)
+	}
+	err = r.LoadSets(ctx, kept, func(s SetInfo, l Loaded) error {
+		err := l.Err
+		if err == nil && !s.Partial {
+			if l.Manifest.Partial {
+				err = errors.New("it is a partial backup")
+			} else {
+				err = checkArchiveSizes(l.Manifest, l.Checksums, sizes)
+			}
+		}
 		if err != nil {
-			return plan, fmt.Errorf("retention blocked by kept set %s: %w", id, err)
+			return fmt.Errorf("retention blocked by kept set %s: %w", s.ID, err)
 		}
-		if m.Partial {
-			return plan, fmt.Errorf("retention blocked by partial kept set %s", id)
-		}
-		if err := r.checkArchiveSizes(ctx, m, cs); err != nil {
-			return plan, fmt.Errorf("retention blocked by kept set %s: %w", id, err)
-		}
-	}
-	for _, id := range plan.PartialKeep {
-		if !partialComplete[id] {
-			continue
-		}
-		if _, _, err := r.LoadManifest(ctx, id); err != nil {
-			return plan, fmt.Errorf("retention blocked by kept partial set %s: %w", id, err)
-		}
-	}
-	purge := func(id string, partial bool) error {
-		if logf != nil {
-			logf("retention: %s %s (%s)", map[bool]string{true: "would delete", false: "deleting"}[dry], SetPathFor(id, partial), plan.Reason[id])
-		}
-		if dry {
-			return nil
-		}
-		return r.RC.Purge(ctx, SetPathFor(id, partial))
-	}
-	for _, id := range plan.Delete {
-		if err := r.checkMarker(ctx, id); err != nil {
-			return plan, fmt.Errorf("retention cannot confirm ownership of set %s: %w", id, err)
-		}
-	}
-	for _, id := range plan.PartialDelete {
-		if err := r.checkMarkerAt(ctx, id, SetPathFor(id, true)); err != nil {
-			return plan, fmt.Errorf("retention cannot confirm ownership of partial set %s: %w", id, err)
-		}
+		return nil
+	})
+	if err != nil {
+		return plan, err
 	}
 	// One set that cannot be deleted must not keep every other expired set alive.
-	var failures []error
+	var expired []string
 	for _, id := range plan.Delete {
-		if err := purge(id, false); err != nil {
-			failures = append(failures, fmt.Errorf("delete set %s: %w", id, err))
-		}
+		expired = append(expired, SetPathFor(id, false))
 	}
 	for _, id := range plan.PartialDelete {
-		if err := purge(id, true); err != nil {
-			failures = append(failures, fmt.Errorf("delete partial set %s: %w", id, err))
-		}
+		expired = append(expired, SetPathFor(id, true))
 	}
-	return plan, errors.Join(failures...)
+	_, err = r.purge(ctx, expired, plan.Reason, dry, logf)
+	return plan, err
+}
+
+// purge deletes the given set directories after confirming that Gokupper created all of them. It
+// continues after a failed deletion and returns how many succeeded.
+func (r *Repo) purge(ctx context.Context, bases []string, reason map[string]string, dry bool, logf func(string, ...any)) (int, error) {
+	if err := r.checkMarkers(ctx, bases); err != nil {
+		return 0, fmt.Errorf("retention cannot confirm ownership: %w", err)
+	}
+	verb := "deleting"
+	if dry {
+		verb = "would delete"
+	}
+	deleted := 0
+	var failures []error
+	for _, base := range bases {
+		if logf != nil {
+			logf("retention: %s %s (%s)", verb, base, reason[path.Base(base)])
+		}
+		if !dry {
+			if err := r.RC.Purge(ctx, base); err != nil {
+				failures = append(failures, fmt.Errorf("delete %s: %w", base, err))
+				continue
+			}
+		}
+		deleted++
+	}
+	return deleted, errors.Join(failures...)
 }
 
 // PruneIncomplete deletes only stale incomplete full sets (never touching any complete set) so
@@ -661,48 +775,22 @@ func (r *Repo) PruneIncomplete(ctx context.Context, ret config.Retention, dry bo
 	if err != nil {
 		return 0, err
 	}
-	now := time.Now().UTC()
-	var complete, incomplete []SetInfo
-	for _, s := range sets {
+	var newestComplete time.Time
+	var incomplete []SetInfo
+	for _, s := range sets { // oldest first
 		if s.Marker && s.Complete {
-			complete = append(complete, s)
+			newestComplete = s.Time
 		} else if s.Marker {
 			incomplete = append(incomplete, s)
 		}
 	}
-	sortSetsByTime(complete)
-	sortSetsByTime(incomplete)
-	var newestComplete time.Time
-	if len(complete) > 0 {
-		newestComplete = complete[len(complete)-1].Time
+	reasons := incompletePruneReasons(incomplete, ret, time.Now().UTC(), newestComplete, "set")
+	var bases []string
+	for _, id := range slices.Sorted(maps.Keys(reasons)) {
+		bases = append(bases, SetPath(id))
 	}
-	reasons := incompletePruneReasons(incomplete, ret, now, newestComplete, "set")
-	if len(reasons) == 0 {
+	if len(bases) == 0 {
 		return 0, nil
 	}
-	var ids []string
-	for id := range reasons {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		if err := r.checkMarker(ctx, id); err != nil {
-			return 0, fmt.Errorf("incomplete prune cannot confirm ownership of set %s: %w", id, err)
-		}
-	}
-	deleted := 0
-	var failures []error
-	for _, id := range ids {
-		if logf != nil {
-			logf("retention: %s %s (%s)", map[bool]string{true: "would delete", false: "deleting"}[dry], SetPath(id), reasons[id])
-		}
-		if !dry {
-			if err := r.RC.Purge(ctx, SetPath(id)); err != nil {
-				failures = append(failures, fmt.Errorf("delete incomplete set %s: %w", id, err))
-				continue
-			}
-		}
-		deleted++
-	}
-	return deleted, errors.Join(failures...)
+	return r.purge(ctx, bases, reasons, dry, logf)
 }
