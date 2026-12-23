@@ -2,6 +2,7 @@ package dbs
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/url"
 	"strconv"
@@ -155,12 +156,35 @@ func (mongoAdapter) DumpDB(ctx context.Context, e *Env, in *Instance, db string,
 	return runTo(cmd, w, in.Creds.Password, encodeURIUserinfo(in.Creds.Password))
 }
 
+func (m mongoAdapter) Occupied(ctx context.Context, e *Env, in *Instance, db DBInfo) (string, error) {
+	if !in.hasDB(db.Name) {
+		return "", nil
+	}
+	name, _ := json.Marshal(db.Name) // a JSON string is a valid JavaScript literal
+	js := `var d=db.getSiblingDB(` + string(name) + `); print(d.getCollectionNames().length)`
+	what := "collections"
+	if db.Name == "admin" {
+		// A new server already has system.version and, with authentication, the root user this
+		// restore connects as. Any other account would be overwritten by the dumped one.
+		self, _ := json.Marshal(firstNonEmpty(in.Creds.AuthDB, "admin") + "." + in.Creds.User)
+		js = `var d=db.getSiblingDB("admin"); print(d.getCollectionNames().filter(function(c){return c.indexOf("system.")!==0}).length` +
+			`+d.getCollection("system.users").find({_id:{$ne:` + string(self) + `}}).toArray().length` +
+			`+d.getCollection("system.roles").find({}).toArray().length)`
+		what = "collections, users or roles"
+	}
+	out, err := m.eval(ctx, e, in, js)
+	if err != nil {
+		return "", err
+	}
+	return describeCount(lastLine(out), what)
+}
+
 func (mongoAdapter) RestoreDB(ctx context.Context, e *Env, in *Instance, db DBInfo, r io.Reader) error {
 	script := `exec mongorestore --uri="$GOKUPPER_MONGO_URI" --archive --quiet`
+	// Restoring the admin database merges its users and roles by itself. mongorestore rejects
+	// --restoreDbUsersAndRoles there, and --drop would delete accounts missing from the dump.
 	if db.Name != "admin" {
 		script += " --drop"
-	} else {
-		script += " --restoreDbUsersAndRoles"
 	}
 	cmd := e.D.ExecCmd(ctx, in.C.Name, mongoEnv(in), true, "sh", "-c", script)
 	return runIn(cmd, r, in.Creds.Password, encodeURIUserinfo(in.Creds.Password))

@@ -161,13 +161,15 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("Docker discovery is incomplete: %s", inv.DockerErr)
 	}
 	if partial {
-		want := map[string]bool{}
+		want, selected := map[string]bool{}, map[string]bool{}
 		for _, id := range opts.SourceIDs {
-			want[id] = true
+			want[id], selected[id] = true, true
 		}
 		var sel []*model.Source
 		for _, s := range inv.Sources {
-			if want[s.ID] {
+			// A selected source brings along the nested mounts its archive misses, so that a
+			// partial set reports the gap just like a full one.
+			if want[s.ID] || selected[s.Meta["nested_in"]] {
 				sel = append(sel, s)
 				delete(want, s.ID)
 			}
@@ -628,15 +630,18 @@ func (r *Runner) finalize(ctx context.Context, start time.Time, setID, base stri
 		r.Log.Printf("commit failed: %v", commitErr)
 	}
 	if !partial {
+		// The set itself is unaffected, so a retention failure never changes the run's result.
+		// It is reported separately because old sets then pile up until the remote is full.
+		var err error
 		if complete {
-			if _, err := r.Repo.ApplyRetention(ctx, r.Cfg.Retention, false, r.Log.Printf); err != nil {
-				r.Log.Printf("retention error: %v", err)
-			}
+			_, err = r.Repo.ApplyRetention(ctx, r.Cfg.Retention, false, r.Log.Printf)
 		} else {
-			if _, err := r.Repo.PruneIncomplete(ctx, r.Cfg.Retention, false, r.Log.Printf); err != nil {
-				r.Log.Printf("incomplete set prune error: %v", err)
-			}
+			_, err = r.Repo.PruneIncomplete(ctx, r.Cfg.Retention, false, r.Log.Printf)
 		}
+		if err != nil {
+			r.Log.Printf("WARNING: retention failed, old sets were not pruned [%s]: %v", status.ErrRetentionFailed, err)
+		}
+		r.Status.RecordRetention(err == nil)
 	}
 	r.reportStatus(ctx, start, complete, partial, m, total, archives, okSrc, failed, dbTypes)
 	r.Log.Printf("backup set %s finished: complete=%v archives=%d failed=%d", setID, complete, archives, failed)

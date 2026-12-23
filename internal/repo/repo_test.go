@@ -419,3 +419,50 @@ func TestPartialRetentionKeepsNewestWhenDisabled(t *testing.T) {
 		}
 	}
 }
+
+func TestOneFailedPurgeDoesNotKeepOtherExpiredSets(t *testing.T) {
+	ctx := context.Background()
+	r, root := localRepo(t)
+	real, err := exec.LookPath("rclone")
+	if err != nil {
+		t.Skip("rclone missing")
+	}
+	stub := filepath.Join(t.TempDir(), "rclone")
+	script := "#!/bin/sh\ncase \"$*\" in *purge*\"$TEST_STUCK_SET\"*) echo 'permission denied' >&2; exit 1 ;; esac\nexec " + real + " \"$@\"\n"
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r.RC.Bin = stub
+	exists := func(id string) bool {
+		_, err := os.Stat(filepath.Join(root, SetPath(id)))
+		return err == nil
+	}
+
+	stuck, expired, latest := set(1, true), set(2, true), set(3, true)
+	for _, s := range []SetInfo{stuck, expired, latest} {
+		writeCompleteSet(t, root, s)
+	}
+	t.Setenv("TEST_STUCK_SET", stuck.ID)
+	_, err = r.ApplyRetention(ctx, config.Retention{Daily: 1}, false, nil)
+	if err == nil || !strings.Contains(err.Error(), stuck.ID) {
+		t.Fatalf("ApplyRetention: err = %v, want one naming %s", err, stuck.ID)
+	}
+	if !exists(stuck.ID) || exists(expired.ID) || !exists(latest.ID) {
+		t.Fatal("ApplyRetention: want the stuck and the latest set left, and nothing else")
+	}
+
+	var incomplete []SetInfo
+	for day := 1; day <= 2; day++ {
+		s := setAt(time.Date(2026, 10, day, 3, 0, 0, 0, time.UTC), false)
+		incomplete = append(incomplete, s)
+		if err := os.MkdirAll(filepath.Join(root, SetPath(s.ID)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFixture(t, filepath.Join(root, SetPath(s.ID), MarkerName), Marker{SetID: s.ID, Created: s.Time, Tool: "gokupper test"})
+	}
+	t.Setenv("TEST_STUCK_SET", incomplete[0].ID)
+	n, err := r.PruneIncomplete(ctx, config.Retention{}, false, nil)
+	if err == nil || n != 1 || !exists(incomplete[0].ID) || exists(incomplete[1].ID) {
+		t.Fatalf("PruneIncomplete = %d, %v", n, err)
+	}
+}

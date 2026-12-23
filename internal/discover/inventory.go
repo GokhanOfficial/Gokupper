@@ -44,6 +44,8 @@ type Inventory struct {
 	Notes         []string
 	// ExcludedContainers are filtered out by containers.include/exclude; they are not part of the backup.
 	ExcludedContainers map[string]bool
+	// NestedMounts are the mount points below a source that discovery has accounted for.
+	NestedMounts map[string]bool
 }
 
 // Builder runs discovery.
@@ -360,6 +362,20 @@ func (b *Builder) Build(ctx context.Context) (*Inventory, error) {
 			addPath(s)
 		}
 	}
+	mounts, err := readMounts()
+	if err != nil {
+		inv.Notes = append(inv.Notes, "NESTED_MOUNTS_UNKNOWN: "+err.Error())
+	}
+	// A source does not cover what lies on a filesystem mounted below it, so such a path (a
+	// container's bind mount, typically) gets a source of its own.
+	crossesMount := func(root, p string) bool {
+		for _, mp := range skippedMounts(root, mounts) {
+			if within(mp, p) {
+				return true
+			}
+		}
+		return false
+	}
 	coveringPath := func(p string) *model.Source {
 		var best *model.Source
 		bl := -1
@@ -367,7 +383,7 @@ func (b *Builder) Build(ctx context.Context) (*Inventory, error) {
 			if ps.src.Kind == model.KindFiles || ps.src.State == model.StateExcluded {
 				continue
 			}
-			if within(ps.path, p) && len(ps.path) > bl {
+			if within(ps.path, p) && len(ps.path) > bl && !crossesMount(ps.path, p) {
 				best, bl = ps.src, len(ps.path)
 			}
 		}
@@ -447,7 +463,7 @@ func (b *Builder) Build(ctx context.Context) (*Inventory, error) {
 			if !c.Running && s.State == "" {
 				for _, in := range inv.Instances {
 					if in.C == c {
-						s.Note("cold copy of stopped database container " + c.Name)
+						s.NoteColdDatabase(c.Name)
 					}
 				}
 			}
@@ -570,6 +586,11 @@ func (b *Builder) Build(ctx context.Context) (*Inventory, error) {
 		if len(need) > 0 {
 			add(&model.Source{Kind: model.KindFiles, Name: "compose-" + c.ComposeProject, Path: c.ComposeDir, Files: need, Project: c.ComposeProject, Group: c.ComposeProject})
 		}
+	}
+
+	// ---- filesystems mounted below a source ----
+	for _, s := range checkNestedMounts(inv, cfg, mounts) {
+		add(s)
 	}
 
 	// ---- SQLite ----

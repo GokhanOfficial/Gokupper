@@ -221,10 +221,14 @@ Disaster recovery from the newest valid complete set by default.
   `yum`, `zypper`, or `pacman`). The package index is refreshed first
   (`apt-get update`, `pacman -Sy`) so a fresh host can install instead of
   failing on an empty local index; `--files-only` skips every Docker phase.
-- `--overwrite` replaces existing files. Without it existing files are kept,
-  which is the safe default on a live system.
-- `--root DIR` extracts file archives and rebases Docker Compose paths under
-  `DIR` instead of `/` (for safe rehearsal or staging).
+- `--overwrite` replaces existing files and database contents. Without it,
+  existing files are kept, and the restore stops before the first import if a
+  target database (PostgreSQL, MySQL/MariaDB, MongoDB, Redis/Valkey) already
+  holds data. Accounts are only replayed into a server without data.
+- `--root DIR` extracts files under `DIR` instead of `/`. It requires
+  `--files-only`, because containers, volumes and databases belong to the Docker
+  daemon and cannot be redirected to a directory. See
+  [Rehearsing a restore](#rehearsing-a-restore).
 
 ### `list`, `status`, `verify`
 
@@ -237,7 +241,9 @@ gokupper verify [--latest] [--set ID] [--quick]
 `list` shows every set with its state (`complete`, `INCOMPLETE`, `INVALID`) and
 marks the current `latest`. `status` prints `status.json`. `verify` re-downloads
 each archive of a set and compares its sha256 (`--quick` compares size only);
-a successful full verify also records `last_restore_test_at`.
+a successful full verify also records `last_verify_at`. It proves that the
+archives are intact, not that they restore; see
+[Rehearsing a restore](#rehearsing-a-restore).
 
 ### `retention`
 
@@ -249,7 +255,7 @@ Applies the grandfather-father-son policy plus the partial and incomplete-set
 limits documented under [`retention`](#retention). It always keeps the latest
 complete set, protects the newest incomplete set while younger than 24 hours,
 and never deletes objects it does not recognise as Gokupper sets. `--dry-run`
-prints the plan.
+prints the plan. The outcome is recorded as `retention_ok` in `status.json`.
 
 ### `doctor`
 
@@ -367,6 +373,16 @@ Array of `{ "path": "/abs/path", "mode": "per-child" | "whole" }`.
 `per-child` gives each top-level child its own archive (better for many
 projects, lets a single project be restored alone); `whole` archives the
 directory as one unit.
+
+An archive never crosses into another filesystem. A disk, network share or tmpfs
+mounted below a source is therefore not part of that source's archive. A
+container's bind mount on such a filesystem gets an archive of its own. For
+anything else Gokupper asks for a decision: the mount is listed as
+`requires_configuration` (`NESTED_MOUNT`) by `doctor`, `discover` and
+`backup --dry-run`, and backups stay incomplete (exit 3) until you add the mount
+point to `host_dirs` or to `exclude.paths`. Btrfs subvolumes that are not mounted
+separately do not appear in the mount table and are not detected; list them in
+`host_dirs`.
 
 ### `exclude`
 
@@ -527,6 +543,10 @@ config and the crypt password, and nothing else.
    affected target, then re-run with `--resume --overwrite` or restore into a
    clean destination.
 
+   If it stops because a database "is not empty" on a new host, an init script
+   from your project most likely filled it on first start. Check that nothing
+   else wrote to it, then re-run with `--overwrite` (without `--resume`).
+
 7. **Verify afterwards** and keep verifying:
 
    ```bash
@@ -534,12 +554,29 @@ config and the crypt password, and nothing else.
    gokupper doctor
    ```
 
+### Rehearsing a restore
+
+On the live host, rehearse the files only:
+
+```bash
+gokupper restore --files-only --root /tmp/drill --yes
+```
+
+This downloads and verifies the file and SQLite archives and extracts them below
+`/tmp/drill`. Docker is not touched. A successful rehearsal of a whole set is
+recorded as `last_restore_test_at`.
+
+`--root` without `--files-only` is refused, also with `--dry-run`: the containers,
+volumes and databases would be the live ones. To rehearse those, run the full
+restore (step 5) on a separate machine or VM with its own Docker daemon.
+
 Practical notes:
 
 - Restoring the archived system config on a fresh install is opt-in
   (`restore.apply_system_config`) because it overwrites sshd, firewall and
   reverse proxy files. Do the file restore first, inspect, then apply.
-- `--overwrite` is needed to replace existing files; the default keeps them.
+- `--overwrite` is needed to replace existing files or to import into a database
+  that already holds data. The default keeps files and refuses such databases.
 - Application startup failures are recognised as failures, not as success with a
   healthy-looking log line.
 - A single-source restore (`--source ID`) is a partial set operation: it does not
@@ -573,7 +610,12 @@ Full detail in [SECURITY.md](SECURITY.md). The short version:
 - `state`: `idle` or `running`.
 - `general`: version, `last_result` (`success` / `incomplete` / `failed` /
   `running`), timestamps, `last_success_age_seconds`, duration, error code
-  counts.
+  counts. `last_verify_at` is the last successful full `verify`;
+  `last_restore_at` and `last_restore_result` (`success` / `failed`) describe the
+  last restore; `last_restore_test_at` is the last successful rehearsal.
+- `general.retention_ok`: `false` when old sets could not be deleted, together
+  with the error code `RETENTION_FAILED`. The backup itself stays valid and still
+  exits 0, so alert on this field before the remote fills up.
 - `discovery` / `storage` / `performance` blocks: source counts,
   `coverage_percent`, set and archive counts, remote and local capacity,
   compression ratio, throughput, peak RSS.
@@ -588,6 +630,7 @@ make build       # ./gokupper, static, version stamped from git describe
 make vet         # go vet ./...
 make test        # go test ./... -count=1
 make test-race   # go test -race ./... -count=1
+make test-docker # real database containers; only on an otherwise unused daemon
 make dist        # dist/gokupper-linux-{amd64,arm64}, cross-compiled, static
 make clean
 ```
@@ -603,8 +646,10 @@ static file per architecture. Dependencies are the host tools listed in
 [Requirements](#requirements) — they are invoked, never vendored.
 
 Tests exist at three levels: unit tests per package, end-to-end tests that run a
-real backup/restore round trip against a local fake remote, and an opt-in Docker
-+ PostgreSQL disaster-recovery test (`GOKUPPER_DOCKER_TESTS=1`).
+real backup/restore round trip against a local fake remote, and opt-in Docker
+tests (`GOKUPPER_DOCKER_TESTS=1`) that back up, destroy and restore real
+PostgreSQL, MariaDB, MongoDB and Redis servers. CI runs all of them, and a release
+is only published when they pass.
 
 ## License
 

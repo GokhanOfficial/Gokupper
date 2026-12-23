@@ -63,6 +63,16 @@ type Instance struct {
 
 func (i *Instance) Note(s string) { i.Notes = append(i.Notes, s) }
 
+// hasDB reports whether Probe listed the database.
+func (i *Instance) hasDB(name string) bool {
+	for _, d := range i.DBs {
+		if d.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // Env bundles the dependencies of adapters.
 type Env struct {
 	D   *dockerx.Docker
@@ -87,6 +97,10 @@ type Adapter interface {
 	DumpGlobals(ctx context.Context, e *Env, in *Instance, w io.Writer) (bool, error)
 	RestoreGlobals(ctx context.Context, e *Env, in *Instance, r io.Reader) error
 	RestoreDB(ctx context.Context, e *Env, in *Instance, db DBInfo, r io.Reader) error
+	// Occupied describes the existing data a restore of db would replace, or returns "" when
+	// there is none. It runs after Probe (Redis: on the not yet started container) and only
+	// reads. An error means "unknown", which callers must not treat as empty.
+	Occupied(ctx context.Context, e *Env, in *Instance, db DBInfo) (string, error)
 	DumpEntry() string    // file name inside the archive for a database dump
 	GlobalsEntry() string // ditto for globals ("" if none)
 }

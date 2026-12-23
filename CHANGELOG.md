@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `restore --root DIR` is refused without `--files-only`. It used to redirect
+  files only, so a rehearsal restored volumes and databases on the live host.
+- A restore no longer imports into a PostgreSQL, MySQL/MariaDB, MongoDB or
+  Redis/Valkey target that already holds data unless `--overwrite` is given. All
+  targets are checked before the first import. The raw data volume of a stopped
+  database is protected in the same way.
+
+### Added
+
+- `status.json`: `retention_ok`, `last_verify_at`, `last_restore_result` and the
+  error code `RETENTION_FAILED` (status schema 2).
+- CI backs up, destroys and restores real database containers; releases depend
+  on it. `make test-docker` runs the same tests.
+
+### Changed
+
+- **Backups can become incomplete (exit 3) after upgrading.** A filesystem mounted
+  below a source is not part of its archive. This was only a note in the manifest
+  of a complete set; now it is `requires_configuration` until the mount point is
+  in `host_dirs` or `exclude.paths`. Run `gokupper doctor` after upgrading.
+- `verify` records `last_verify_at` instead of `last_restore_test_at`, which now
+  means a successful `restore --files-only --root DIR` of a whole set. Existing
+  values are moved.
+
+### Fixed
+
+- A container's bind mount on a filesystem mounted below a project was considered
+  covered by that project and was in no archive. It now gets its own.
+- MongoDB servers with a dumped `admin` database could not be restored:
+  `mongorestore` rejects `--restoreDbUsersAndRoles` in that form.
+- A database restore could reach the temporary server that official images run
+  during their first start.
+- `verify`, `restore` and a concurrent `backup` no longer overwrite each other's
+  fields in `status.json`.
+- One set that cannot be deleted no longer keeps other expired sets alive.
+
 ## [1.1.2] - 2026-12-12
 
 Resilience release for remote rate limiting. No configuration changes are required.

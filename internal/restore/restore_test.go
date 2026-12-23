@@ -112,17 +112,18 @@ func newFixture(t *testing.T) *fixture {
 	cfg.Timeouts.Retries = 0
 	rc := &rclone.Client{Bin: filepath.Join(f.bin, "rclone"), Remote: "test:"}
 	f.e = &Engine{
-		Cfg:        cfg,
-		Home:       f.home,
-		Version:    "test",
-		RC:         rc,
-		Repo:       &repo.Repo{RC: rc},
-		D:          &dockerx.Docker{Bin: filepath.Join(f.bin, "docker")},
-		Out:        f.out,
-		man:        &model.Manifest{SetID: testSetID, OS: "linux", Arch: goarch(), Complete: true},
-		done:       map[string]bool{},
-		extracting: map[string]bool{},
-		opts:       Options{Root: "/", Overwrite: true},
+		Cfg:         cfg,
+		Home:        f.home,
+		Version:     "test",
+		RC:          rc,
+		Repo:        &repo.Repo{RC: rc},
+		D:           &dockerx.Docker{Bin: filepath.Join(f.bin, "docker")},
+		Out:         f.out,
+		man:         &model.Manifest{SetID: testSetID, OS: "linux", Arch: goarch(), Complete: true},
+		done:        map[string]bool{},
+		extracting:  map[string]bool{},
+		initialized: map[string]bool{},
+		opts:        Options{Root: "/", Overwrite: true},
 	}
 	f.e.base = manifestBase(f.e.man)
 	return f
@@ -254,86 +255,31 @@ func TestManifestBase(t *testing.T) {
 	}
 }
 
-// ---- GK-09: --root rebasing of Compose paths ----
+// ---- GK-09: Compose paths ----
 
-func TestRebase(t *testing.T) {
+func TestComposePathsReachDocker(t *testing.T) {
 	f := newFixture(t)
-	cases := []struct{ root, in, want string }{
-		{"/", "/srv/apps/app", "/srv/apps/app"},
-		{"", "/srv/apps/app", "/srv/apps/app"},
-		{"/tmp/drill", "/srv/apps/app", "/tmp/drill/srv/apps/app"},
-		{"/tmp/drill", "/srv/apps/app/docker-compose.yml", "/tmp/drill/srv/apps/app/docker-compose.yml"},
-		{"/tmp/drill", "", ""},
-	}
-	for _, c := range cases {
-		f.e.opts = Options{Root: c.root}
-		if got := f.e.rebase(c.in); got != c.want {
-			t.Errorf("rebase(root=%q, %q) = %q, want %q", c.root, c.in, got, c.want)
-		}
-	}
-}
-
-func TestCreateDockerRebasesComposePaths(t *testing.T) {
-	for _, tc := range []struct {
-		name, root, wantDir string
-	}{
-		{"drill", "/tmp/drill", "/tmp/drill/srv/apps/app"},
-		{"live", "/", "/srv/apps/app"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newFixture(t)
-			f.e.opts = Options{Root: tc.root}
-			f.e.inv = &invDoc{}
-			f.e.conts = []dockerx.Container{{
-				Name:           "app-web-1",
-				Running:        true,
-				ComposeProject: "app",
-				ComposeDir:     "/srv/apps/app",
-				ComposeFiles:   []string{"/srv/apps/app/docker-compose.yml", "/srv/apps/app/override.yml"},
-				ComposeService: "web",
-			}}
-			if err := f.e.createDocker(context.Background()); err != nil {
-				t.Fatalf("createDocker: %v", err)
-			}
-			calls := f.dockerCalls()
-			if len(calls) != 1 {
-				t.Fatalf("expected one docker call, got %d: %v", len(calls), calls)
-			}
-			got := " " + strings.Join(calls[0], " ") + " "
-			for _, want := range []string{
-				" compose ",
-				// Values are attached with "=": a value can never be read as a flag.
-				" -p=app ",
-				" --project-directory=" + tc.wantDir + " ",
-				" -f=" + filepath.Join(tc.wantDir, "docker-compose.yml") + " ",
-				" -f=" + filepath.Join(tc.wantDir, "override.yml") + " ",
-			} {
-				if !strings.Contains(got, want) {
-					t.Errorf("docker argv %v does not contain %q", calls[0], want)
-				}
-			}
-			if strings.Contains(got, " /srv/apps/app ") && tc.root != "/" {
-				t.Errorf("compose directory was not rebased: %v", calls[0])
-			}
-		})
-	}
-}
-
-func TestComposeHintIsRebased(t *testing.T) {
-	f := newFixture(t)
-	f.e.opts = Options{Root: "/tmp/drill"}
+	f.e.inv = &invDoc{}
 	f.e.conts = []dockerx.Container{{
-		Name:           "db-1",
-		ComposeProject: "db",
-		ComposeDir:     "/srv/apps/db",
-		ComposeFiles:   []string{"/srv/apps/db/docker-compose.yml"},
-		ComposeService: "postgres",
+		Name:           "app-web-1",
+		Running:        true,
+		ComposeProject: "app",
+		ComposeDir:     "/srv/apps/app",
+		ComposeFiles:   []string{"/srv/apps/app/docker-compose.yml", "/srv/apps/app/override.yml"},
+		ComposeService: "web",
 	}}
-	got := f.e.composeCommand("db-1")
-	for _, want := range []string{"--project-directory /tmp/drill/srv/apps/db", "-f /tmp/drill/srv/apps/db/docker-compose.yml", "docker compose -p db"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("compose hint %q does not contain %q", got, want)
-		}
+	if err := f.e.createDocker(context.Background()); err != nil {
+		t.Fatalf("createDocker: %v", err)
+	}
+	// Values are attached with "=": a value can never be read as a flag.
+	want := []string{"compose", "-p=app", "--project-directory=/srv/apps/app",
+		"-f=/srv/apps/app/docker-compose.yml", "-f=/srv/apps/app/override.yml", "create", "--no-recreate"}
+	if calls := f.dockerCalls(); len(calls) != 1 || !slices.Equal(calls[0], want) {
+		t.Fatalf("docker calls = %v, want %v", calls, want)
+	}
+	const hint = "docker compose -p app --project-directory /srv/apps/app -f /srv/apps/app/docker-compose.yml -f /srv/apps/app/override.yml up -d web"
+	if got := f.e.composeCommand("app-web-1"); got != hint {
+		t.Errorf("compose hint = %q, want %q", got, hint)
 	}
 	if got := f.e.composeCommand("unknown"); got != "docker start unknown" {
 		t.Errorf("hint for an unknown container = %q", got)
@@ -774,7 +720,7 @@ func TestDryRunWithoutLogOrTmp(t *testing.T) {
 	// A dry run must work with no logger, no temp dir and no status tracker.
 	f.e.Log, f.e.Tmp, f.e.Status = nil, nil, nil
 	root := filepath.Join(f.dir, "drill")
-	err := f.e.Run(context.Background(), Options{DryRun: true, SetID: testSetID, Root: root})
+	err := f.e.Run(context.Background(), Options{DryRun: true, FilesOnly: true, SetID: testSetID, Root: root})
 	if err != nil {
 		t.Fatalf("dry run: %v", err)
 	}
@@ -782,8 +728,8 @@ func TestDryRunWithoutLogOrTmp(t *testing.T) {
 	if !strings.Contains(out, "RESTORE PLAN") {
 		t.Errorf("plan was not printed:\n%s", out)
 	}
-	if !strings.Contains(out, "rebased under --root "+root) {
-		t.Errorf("plan does not mention the rebased Compose paths:\n%s", out)
+	if !strings.Contains(out, "extracted under --root "+root) {
+		t.Errorf("plan does not mention the extraction root:\n%s", out)
 	}
 	for _, p := range []string{f.home, filepath.Join(f.home, "state"), filepath.Join(f.home, "tmp"), filepath.Join(f.home, "logs")} {
 		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
@@ -1198,5 +1144,170 @@ func TestPreflightRefreshesAptListsBeforeProbeAndInstall(t *testing.T) {
 	}
 	if !strings.Contains(f.out.String(), "refreshing package lists: apt-get update") {
 		t.Errorf("refresh was not reported:\n%s", f.out.String())
+	}
+}
+
+// ---- a restore must never reach live containers or databases by accident ----
+
+func TestAlternativeRootRequiresFilesOnly(t *testing.T) {
+	for _, opts := range []Options{
+		{Yes: true},
+		{Yes: true, Overwrite: true},
+		{DryRun: true},
+		{Yes: true, SourceID: "pg-1"},
+	} {
+		f := newFixture(t)
+		f.withTmp()
+		opts.Root = filepath.Join(f.dir, "drill")
+		err := f.e.Run(context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "--files-only") {
+			t.Errorf("%+v: err = %v, want a refusal naming --files-only", opts, err)
+		}
+		if calls := f.dockerCalls(); len(calls) != 0 {
+			t.Errorf("%+v: docker was called: %v", opts, calls)
+		}
+	}
+}
+
+// pgDocker is a PostgreSQL container whose databases hold $FAKE_PG_OBJECTS objects each. The
+// first $FAKE_PG_INIT calls of `docker top` still show the image's init script.
+const pgDocker = `#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_DOCKER_ARGV"
+case "$1" in
+inspect) exec cat "$FAKE_DOCKER_INSPECT" ;;
+top)
+	n=$(cat "$FAKE_DOCKER_ARGV" | grep -c '^top')
+	if [ "$n" -le "${FAKE_PG_INIT:-0}" ]; then echo "UID PID CMD"; echo "999 1 bash /usr/local/bin/docker-entrypoint.sh postgres"; fi ;;
+exec)
+	case "$*" in
+	*"command -v"*|*"SELECT 1") echo 1 ;;
+	*"SHOW server_version"*) echo 16.2 ;;
+	*"FROM pg_catalog.pg_database"*) printf 'app|postgres\nother|postgres\n' ;;
+	*pg_largeobject_metadata*) echo "$FAKE_PG_OBJECTS" ;;
+	*) cat > /dev/null ;;
+	esac ;;
+esac
+`
+
+func pgFixture(t *testing.T) (*fixture, []model.SourceResult) {
+	f := newFixture(t)
+	f.withTmp()
+	f.writeScript("docker", pgDocker)
+	f.e.opts.Overwrite = false
+	f.e.Cfg.Restore.HealthTimeoutSeconds = 5
+	doc := []map[string]any{{"Name": "/pg1", "State": map[string]any{"Running": true}, "Config": map[string]any{"Image": "postgres:16"}}}
+	if err := os.WriteFile(os.Getenv("FAKE_DOCKER_INSPECT"), mustJSON(t, doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	source := func(id, kind, db, entry string) model.SourceResult {
+		return model.SourceResult{
+			Source:  model.Source{ID: id, Kind: kind, Container: "pg1", DBType: "postgres", DBName: db},
+			Archive: f.archive("postgresql/"+id+".tar.gz", tarGz(t, gzEntry{"meta.json", []byte("{}")}, gzEntry{entry, []byte("dump")})),
+		}
+	}
+	rs := []model.SourceResult{
+		source("globals", model.KindPostgresGlobals, "_globals", "globals.sql"),
+		source("app", model.KindPostgres, "app", "dump.pgdump"),
+	}
+	f.e.man.Results = rs
+	return f, rs
+}
+
+func TestDatabaseTargetsNeedOverwriteWhenPopulated(t *testing.T) {
+	ctx := context.Background()
+	t.Run("populated", func(t *testing.T) {
+		f, rs := pgFixture(t)
+		t.Setenv("FAKE_PG_OBJECTS", "7")
+		err := f.e.checkDatabaseTargets(ctx, rs)
+		if err == nil || !strings.Contains(err.Error(), "pg1/app is not empty (7 ") || !strings.Contains(err.Error(), "--overwrite") {
+			t.Fatalf("err = %v", err)
+		}
+		// Roles are server wide: data in a database outside the backup blocks them too.
+		if err := f.e.checkDatabaseTargets(ctx, rs[:1]); err == nil || !strings.Contains(err.Error(), "pg1/other") {
+			t.Fatalf("globals: err = %v", err)
+		}
+		f.e.opts.Overwrite = true
+		if err := f.e.checkDatabaseTargets(ctx, rs); err != nil {
+			t.Fatalf("--overwrite was refused: %v", err)
+		}
+	})
+	t.Run("empty", func(t *testing.T) {
+		f, rs := pgFixture(t)
+		t.Setenv("FAKE_PG_OBJECTS", "0")
+		if err := f.e.checkDatabaseTargets(ctx, rs); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("failed check is not empty", func(t *testing.T) {
+		f, rs := pgFixture(t)
+		t.Setenv("FAKE_PG_OBJECTS", "")
+		if err := f.e.checkDatabaseTargets(ctx, rs); err == nil || !strings.Contains(err.Error(), "check failed") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("resume ignores its own imports", func(t *testing.T) {
+		f, rs := pgFixture(t)
+		t.Setenv("FAKE_PG_OBJECTS", "7")
+		other := rs[1]
+		other.Source.ID, other.Source.DBName = "other", "other"
+		f.e.man.Results = append(rs, other)
+		f.e.done["app"], f.e.done["other"] = true, true
+		if err := f.e.checkDatabaseTargets(ctx, rs); err != nil {
+			t.Fatalf("the globals that are left were refused: %v", err)
+		}
+	})
+}
+
+// The official images answer from a temporary server while their init script runs.
+func TestDatabaseRestoreWaitsForFirstStart(t *testing.T) {
+	f, rs := pgFixture(t)
+	t.Setenv("FAKE_PG_INIT", "1")
+	if _, err := f.e.readyInstance(context.Background(), rs[1]); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.ReadFile(f.argv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _, ok := strings.Cut(string(log), "\ntop pg1\nin")
+	if !ok || strings.Contains(before, "exec ") || strings.Count(string(log), "top pg1") != 2 {
+		t.Fatalf("the temporary server was probed:\n%s", log)
+	}
+}
+
+func TestColdDatabaseVolumeIsNeverMixed(t *testing.T) {
+	f := newFixture(t)
+	f.withTmp()
+	mp := filepath.Join(f.dir, "volume")
+	if err := os.MkdirAll(mp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.writeScript("docker", "#!/bin/sh\necho '"+mp+"'\n")
+	r := model.SourceResult{
+		Source:  model.Source{ID: "vol-1", Kind: model.KindVolume, Volume: "pgdata"},
+		Archive: f.archive("volumes/vol-1.tar.gz", tarGz(t, gzEntry{"PG_VERSION", []byte("16")})),
+	}
+	r.Source.NoteColdDatabase("old-db")
+	restore := func(overwrite bool) error {
+		f.e.opts.Overwrite = overwrite
+		return f.e.restoreVolume(context.Background(), r)
+	}
+	if err := restore(false); err != nil {
+		t.Fatalf("empty volume: %v", err)
+	}
+	if err := os.Remove(filepath.Join(mp, "PG_VERSION")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mp, "live"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := restore(false); err == nil || !strings.Contains(err.Error(), "--overwrite") {
+		t.Fatalf("populated volume: err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(mp, "PG_VERSION")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused restore changed the volume: %v", err)
+	}
+	if err := restore(true); err != nil {
+		t.Fatalf("--overwrite: %v", err)
 	}
 }

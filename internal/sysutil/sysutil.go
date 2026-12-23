@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -30,9 +31,21 @@ func AcquireLock(path string) (*Lock, error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return nil, fmt.Errorf("another gokupper backup/restore is running (lock %s)", path)
+		return nil, fmt.Errorf("another gokupper backup/restore is running (lock %s): %w", path, err)
 	}
 	return &Lock{f: f}, nil
+}
+
+// AcquireLockWait is AcquireLock for short critical sections: it waits up to timeout.
+func AcquireLockWait(path string, timeout time.Duration) (*Lock, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		l, err := AcquireLock(path)
+		if err == nil || !errors.Is(err, syscall.EWOULDBLOCK) || time.Now().After(deadline) {
+			return l, err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func (l *Lock) Release() {

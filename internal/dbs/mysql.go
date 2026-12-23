@@ -205,6 +205,20 @@ func (m mysqlAdapter) DumpGlobals(ctx context.Context, e *Env, in *Instance, w i
 	return true, nil
 }
 
+func (m mysqlAdapter) Occupied(ctx context.Context, e *Env, in *Instance, db DBInfo) (string, error) {
+	if !in.hasDB(db.Name) {
+		return "", nil
+	}
+	name := mysqlLit(db.Name)
+	out, err := m.q(ctx, e, in, "SELECT (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema="+name+
+		")+(SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema="+name+
+		")+(SELECT COUNT(*) FROM information_schema.events WHERE event_schema="+name+")")
+	if err != nil {
+		return "", err
+	}
+	return describeCount(string(out), "tables, routines or events")
+}
+
 func (m mysqlAdapter) RestoreGlobals(ctx context.Context, e *Env, in *Instance, r io.Reader) error {
 	e.registerSecret(in.Creds.Password)
 	cmd := e.D.ExecCmd(ctx, in.C.Name, myEnv(in), true, append([]string{in.Extra["client"]}, mysqlConnArgs(in)...)...)

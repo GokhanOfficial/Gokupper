@@ -7,7 +7,7 @@ UPDATE_REPO ?= GokhanOfficial/Gokupper
 # `gokupper version` and the self-updater read at runtime.
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.updateRepo=$(UPDATE_REPO)
 
-.PHONY: build vet test test-race dist clean
+.PHONY: build vet test test-race test-docker dist clean
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o gokupper .
@@ -20,6 +20,10 @@ test:
 
 test-race:
 	go test -race ./... -count=1
+
+# Real containers: only on a Docker daemon that runs nothing else.
+test-docker:
+	GOKUPPER_DOCKER_TESTS=1 go test -run '^TestDocker' -count=1 -v .
 
 dist:
 	VERSION="$(VERSION)" UPDATE_REPO="$(UPDATE_REPO)" ./build.sh
