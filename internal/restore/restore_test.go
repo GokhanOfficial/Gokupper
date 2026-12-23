@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -28,8 +29,8 @@ import (
 
 const testSetID = "2024-01-02T030405Z"
 
-// fakeRclone serves $FAKE_REMOTE as an rclone remote. Only the two subcommands a
-// restore performs before extraction are implemented: cat and lsjson.
+// fakeRclone serves $FAKE_REMOTE as an rclone remote. Only the subcommands a restore
+// performs before extraction are implemented: cat, copy (of listed files) and lsjson.
 const fakeRcloneScript = `#!/bin/sh
 cmd="$1"
 shift
@@ -50,6 +51,12 @@ lsjson)
 	;;
 cat)
 	exec cat "$FAKE_REMOTE/${1#*:}"
+	;;
+copy) # --files-from-raw - --no-traverse SRC DST
+	src="$FAKE_REMOTE/${4#*:}"
+	while read -r f; do
+		if [ -f "$src/$f" ]; then mkdir -p "$(dirname "$5/$f")" && cp "$src/$f" "$5/$f"; fi
+	done
 	;;
 *)
 	echo "fake rclone: unsupported subcommand $cmd" >&2
@@ -119,7 +126,7 @@ func newFixture(t *testing.T) *fixture {
 		Repo:        &repo.Repo{RC: rc},
 		D:           &dockerx.Docker{Bin: filepath.Join(f.bin, "docker")},
 		Out:         f.out,
-		man:         &model.Manifest{SetID: testSetID, OS: "linux", Arch: goarch(), Complete: true},
+		man:         &model.Manifest{SetID: testSetID, OS: "linux", Arch: runtime.GOARCH, Complete: true},
 		done:        map[string]bool{},
 		extracting:  map[string]bool{},
 		initialized: map[string]bool{},
@@ -697,7 +704,7 @@ func TestDryRunWithoutLogOrTmp(t *testing.T) {
 	rec := f.archive("recovery/files-src-files.tar.gz", tarGz(t, gzEntry{"srv/app/a.txt", []byte("a")}))
 	man := model.Manifest{
 		SchemaVersion: 1, FormatVersion: 1, GokupperVersion: "test",
-		SetID: testSetID, Hostname: "host", OS: "linux", Arch: goarch(),
+		SetID: testSetID, Hostname: "host", OS: "linux", Arch: runtime.GOARCH,
 		CreatedAt: time.Now().UTC(), FinishedAt: time.Now().UTC(), Complete: true,
 		Results: []model.SourceResult{{
 			Source:  model.Source{ID: "src-files", Kind: model.KindFiles, Name: "app", State: model.StateDetected, Path: "/srv/app", Files: []string{"/srv/app/a.txt"}},
@@ -1309,5 +1316,142 @@ func TestColdDatabaseVolumeIsNeverMixed(t *testing.T) {
 	}
 	if err := restore(true); err != nil {
 		t.Fatalf("--overwrite: %v", err)
+	}
+}
+
+// ---- downloads: interruption, rate limits, disk space ----
+
+func (f *fixture) failingDownloads(stderr string) (attempts func() int) {
+	log := filepath.Join(f.dir, "downloads")
+	f.writeScript("rclone", "#!/bin/sh\necho x >> '"+log+"'\necho '"+stderr+"' >&2\nexit 1\n")
+	return func() int {
+		b, _ := os.ReadFile(log)
+		return strings.Count(string(b), "x")
+	}
+}
+
+func TestInterruptedDownloadStopsAtOnce(t *testing.T) {
+	f := newFixture(t)
+	f.withTmp()
+	attempts := f.failingDownloads("connection reset by peer")
+	f.e.Cfg.Timeouts.Retries, f.e.Cfg.Timeouts.BackoffSeconds = 2, 60
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := f.e.fetch(ctx, &model.ArchiveRecord{Path: "a.tar.gz"}); err == nil {
+		t.Fatal("expected an error")
+	}
+	if d := time.Since(start); d > 30*time.Second {
+		t.Fatalf("an interrupted download kept waiting for %s", d)
+	}
+	if n := attempts(); n > 1 {
+		t.Fatalf("%d downloads after the interruption", n)
+	}
+}
+
+// The hint after an interruption must name a command that Gokupper then accepts.
+func TestInterruptionHintMatchesTheJournal(t *testing.T) {
+	for _, extracting := range []bool{false, true} {
+		f := newFixture(t)
+		f.withTmp()
+		ctx, cancel := context.WithCancel(context.Background())
+		var set model.Manifest
+		sums := repo.Checksums{Files: map[string]repo.FileSum{}}
+		for _, id := range []string{"files-a", "files-b"} {
+			rec := f.archive("projects/"+id+".tar.gz", tarGz(t, gzEntry{"srv/" + id, []byte("x")}))
+			sums.Files[rec.Path] = repo.FileSum{SHA256: rec.SHA256, Size: rec.Size}
+			set.Results = append(set.Results, model.SourceResult{Source: model.Source{ID: id, Kind: model.KindFiles, Files: []string{"/srv/" + id}}, Archive: rec})
+			set.RestoreOrder = append(set.RestoreOrder, id)
+		}
+		set.SetID, set.OS, set.Arch, set.Complete = testSetID, "linux", runtime.GOARCH, true
+		mb, cb := mustJSON(t, set), mustJSON(t, sums)
+		f.writeSetFile(repo.ManifestName, mb)
+		f.writeSetFile(repo.ChecksumName, cb)
+		f.writeSetFile(repo.MarkerName, mustJSON(t, repo.Marker{SetID: testSetID, Tool: "gokupper test"}))
+		f.writeSetFile(repo.CompleteName, mustJSON(t, model.Complete{SetID: testSetID, ManifestSHA256: repo.Sum(mb), ChecksumsSHA: repo.Sum(cb)}))
+		// The interruption arrives while tar runs, or while the first archive is downloaded.
+		tool, args := "tar", `if [ "$1" = -x ]; then touch "$FLAG"; exec sleep 30; fi; exec /usr/bin/env -i PATH=/usr/bin:/bin tar "$@"`
+		if !extracting {
+			tool, args = "rclone", strings.Replace(strings.TrimPrefix(fakeRcloneScript, "#!/bin/sh\n"), "cat)\n", "cat)\n\tcase \"$1\" in *.tar.gz) touch \"$FLAG\"; exec sleep 30 ;; esac\n", 1)
+		}
+		flag := filepath.Join(f.dir, "flag")
+		t.Setenv("FLAG", flag)
+		f.writeScript(tool, "#!/bin/sh\n"+args)
+		t.Setenv("PATH", f.bin+":"+os.Getenv("PATH"))
+		go func() {
+			for ctx.Err() == nil {
+				if _, err := os.Stat(flag); err == nil {
+					cancel()
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+		err := f.e.Run(ctx, Options{SetID: testSetID, Yes: true, FilesOnly: true, Root: filepath.Join(f.dir, "root")})
+		cancel()
+		want := "--resume to continue"
+		if extracting {
+			want = "without --resume"
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("extracting=%v: %v", extracting, err)
+		}
+	}
+}
+
+func TestDownloadBackoff(t *testing.T) {
+	defer func(f func(time.Duration, time.Duration, error) time.Duration) { fetchBackoff = f }(fetchBackoff)
+	for _, tc := range []struct {
+		stderr   string
+		attempts int
+		atLeast  time.Duration
+	}{
+		{"429 Too Many Requests", 3, rclone.RateLimitMinBackoff},
+		{"connection reset by peer", 3, 0},
+		{"object not found", 1, 0}, // waiting does not bring it back
+	} {
+		f := newFixture(t)
+		f.withTmp()
+		attempts := f.failingDownloads(tc.stderr)
+		f.e.Cfg.Timeouts.Retries, f.e.Cfg.Timeouts.BackoffSeconds = 2, 1
+		var delays []time.Duration
+		fetchBackoff = func(base, cur time.Duration, err error) time.Duration {
+			delays = append(delays, rclone.NextBackoff(base, cur, err))
+			return 0
+		}
+		if _, err := f.e.fetch(context.Background(), &model.ArchiveRecord{Path: "a.tar.gz"}); err == nil {
+			t.Fatal("expected an error")
+		}
+		if n := attempts(); n != tc.attempts || len(delays) != n-1 {
+			t.Errorf("%s: %d attempts, delays %v", tc.stderr, n, delays)
+		}
+		for _, d := range delays {
+			if d < tc.atLeast {
+				t.Errorf("%s: waited only %s", tc.stderr, d)
+			}
+		}
+	}
+}
+
+func TestTmpBytesCoversUnpackedDumps(t *testing.T) {
+	archive := &model.ArchiveRecord{Size: 10, RawSize: 200}
+	for kind, want := range map[string]uint64{
+		model.KindProject: 10, model.KindVolume: 10, model.KindImage: 10,
+		model.KindMySQL: 210, model.KindPostgres: 210, model.KindRedis: 210, model.KindSQLite: 210,
+	} {
+		if got := tmpBytes(model.SourceResult{Source: model.Source{Kind: kind}, Archive: archive}); got != want {
+			t.Errorf("%s needs %d bytes, want %d", kind, got, want)
+		}
+	}
+}
+
+func TestPreflightRefusesDumpLargerThanFreeSpace(t *testing.T) {
+	f := newFixture(t)
+	f.withTmp()
+	rec := f.archive("mysql/a.tar.gz", tarGz(t, gzEntry{"dump.sql", []byte("x")}))
+	rec.RawSize = 1 << 60
+	f.e.cs = &repo.Checksums{Files: map[string]repo.FileSum{rec.Path: {SHA256: rec.SHA256, Size: rec.Size}}}
+	src := model.SourceResult{Source: model.Source{ID: "mysql-a", Kind: model.KindMySQL}, Archive: rec}
+	if err := f.e.preflight(context.Background(), []model.SourceResult{src}); err == nil || !strings.Contains(err.Error(), "not enough local disk space") {
+		t.Fatalf("preflight = %v", err)
 	}
 }

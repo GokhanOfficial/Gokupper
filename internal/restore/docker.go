@@ -509,8 +509,7 @@ func Discover(ctx context.Context, base *rclone.Client, remote, path string, in 
 	var cands []cand
 	for _, rm := range remotes {
 		for _, p := range paths {
-			c := *base
-			c.Remote, c.Base = rm, p
+			c := base.At(rm, p)
 			probe := []string{p}
 			if path == "" {
 				if ents, err := c.List(ctx, "", false); err == nil {
@@ -522,8 +521,7 @@ func Discover(ctx context.Context, base *rclone.Client, remote, path string, in 
 				}
 			}
 			for _, pp := range probe {
-				cc := *base
-				cc.Remote, cc.Base = rm, pp
+				cc := base.At(rm, pp)
 				if _, err := cc.Stat(ctx, repo.LatestName); err == nil {
 					cands = append(cands, cand{rm, pp})
 				} else if _, err := cc.List(ctx, repo.SetsDir, false); err == nil {
@@ -555,7 +553,5 @@ func Discover(ctx context.Context, base *rclone.Client, remote, path string, in 
 		}
 		cands = cands[n-1 : n]
 	}
-	c := *base
-	c.Remote, c.Base = cands[0].remote, cands[0].path
-	return &c, nil
+	return base.At(cands[0].remote, cands[0].path), nil
 }

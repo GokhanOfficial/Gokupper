@@ -3,6 +3,7 @@ package dbs
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -43,7 +44,7 @@ func resolvePGConn(in *Instance, ov *config.DBOverride) (port int, socket string
 	}
 	if socket == "" {
 		toks := containerArgs(in.C)
-		socket = firstNonEmpty(
+		socket = cmp.Or(
 			sniffFlagValue(toks, "--unix_socket_directories", "-k"),
 			sniffSetting(toks, "unix_socket_directories"),
 		)
@@ -56,21 +57,12 @@ func resolvePGConn(in *Instance, ov *config.DBOverride) (port int, socket string
 	}
 	if port == 0 {
 		toks := containerArgs(in.C)
-		port = firstNonZero(validPort(sniffFlagInt(toks, "--port", "-p")), atoiPort(sniffSetting(toks, "port")))
+		port = cmp.Or(validPort(sniffFlagInt(toks, "--port", "-p")), atoiPort(sniffSetting(toks, "port")))
 	}
 	if port == 0 && socket == "" {
 		port = 5432
 	}
 	return port, socket
-}
-
-func firstNonZero(v ...int) int {
-	for _, n := range v {
-		if n != 0 {
-			return n
-		}
-	}
-	return 0
 }
 
 func (pgAdapter) psql(ctx context.Context, e *Env, in *Instance, db, sql string) ([]byte, error) {
@@ -105,7 +97,7 @@ func (p pgAdapter) Probe(ctx context.Context, e *Env, in *Instance) error {
 	for _, u := range users {
 		for _, pass := range pws {
 			for _, d := range mdbs {
-				in.Creds = Creds{User: u, Password: pass, DB: d, Origin: firstNonEmpty(pwOrigin, "default"), Port: pport, Socket: psock}
+				in.Creds = Creds{User: u, Password: pass, DB: d, Origin: cmp.Or(pwOrigin, "default"), Port: pport, Socket: psock}
 				if _, err := p.psql(ctx, e, in, d, "SELECT 1"); err == nil {
 					goto connected
 				}

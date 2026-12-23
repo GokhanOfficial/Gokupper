@@ -149,6 +149,9 @@ func TestExtraFlagsAppliedToEveryInvocation(t *testing.T) {
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("rcat wait: %v", err)
 	}
+	if err := c.CopyTo(ctx, "x", []string{"a.json"}, t.TempDir()); err != nil {
+		t.Fatalf("copy: %v", err)
+	}
 	if err := c.DeleteFile(ctx, "x/old.tar.gz"); err != nil {
 		t.Fatalf("deletefile: %v", err)
 	}
@@ -167,7 +170,7 @@ func TestExtraFlagsAppliedToEveryInvocation(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"version", "lsjson", "cat", "about", "rcat", "deletefile", "purge"} {
+	for _, want := range []string{"version", "lsjson", "cat", "about", "rcat", "copy", "deletefile", "purge"} {
 		if !subs[want] {
 			t.Errorf("rclone %s was not invoked; recorded %v", want, subs)
 		}
@@ -301,18 +304,8 @@ func TestFull(t *testing.T) {
 	}
 }
 
-func TestIsNotFound(t *testing.T) {
-	if !IsNotFound(ErrNotFound) {
-		t.Fatal("ErrNotFound must satisfy IsNotFound")
-	}
-	if IsNotFound(nil) {
-		t.Fatal("nil is not a not-found error")
-	}
-	if IsNotFound(&CmdError{Args: "cat", Code: 1, Stderr: "broken"}) {
-		t.Fatal("a plain command error is not a not-found error")
-	}
+func TestPurgeRefusesRepositoryRoot(t *testing.T) {
 	c, _ := newFake(t, nil)
-	// Purge refuses the repository root.
 	if err := c.Purge(context.Background(), ""); err == nil {
 		t.Fatal("Purge(\"\") must be refused")
 	}
@@ -331,7 +324,7 @@ func TestVersionParsesFirstLine(t *testing.T) {
 
 func TestIsRateLimited(t *testing.T) {
 	for _, m := range []string{
-		"rclone rcat failed: exit status 1: googleapi: got HTTP response code 429 with body: rateLimitExceeded",
+		"rclone rcat: exit 1: googleapi: got HTTP response code 429 with body: rateLimitExceeded",
 		"googleapi: Error 403: User rate limit exceeded, userRateLimitExceeded",
 		"429 Too Many Requests",
 	} {

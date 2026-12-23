@@ -7,8 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-23
+
+Safer restores, and much shorter runs on cloud remotes. Existing sets stay valid
+and `config.json` needs no changes. **Run `gokupper doctor` after upgrading**, see
+"Changed".
+
 ### Security
 
+- Releases are built with Go 1.26.12. Go 1.22 no longer receives fixes, and 45
+  known vulnerabilities of its standard library were reachable from Gokupper.
 - `restore --root DIR` is refused without `--files-only`. It used to redirect
   files only, so a rehearsal restored volumes and databases on the live host.
 - A restore no longer imports into a PostgreSQL, MySQL/MariaDB, MongoDB or
@@ -20,11 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `status.json`: `retention_ok`, `last_verify_at`, `last_restore_result` and the
   error code `RETENTION_FAILED` (status schema 2).
+- `verify_upload`: `"size"` replaces the download of every uploaded archive with
+  one listing. The default `"reread"` keeps the full check. Versions before 1.2.0
+  reject a `config.json` that contains this key.
 - CI backs up, destroys and restores real database containers; releases depend
   on it. `make test-docker` runs the same tests.
 
 ### Changed
 
+- Far fewer rclone processes, each of which takes seconds on a cloud remote. With
+  30 sets, `list` runs 5 instead of 188 and `verify --quick` 4 instead of 52; a
+  backup of 14 archives runs 50 instead of 150. Verifying an archive takes one
+  process instead of three.
+- Compressed data reaches rclone in 64 KiB blocks instead of about 240 bytes at a
+  time, which saves about a third of the CPU time of that stage.
 - **Backups can become incomplete (exit 3) after upgrading.** A filesystem mounted
   below a source is not part of its archive. This was only a note in the manifest
   of a complete set; now it is `requires_configuration` until the mount point is
@@ -44,6 +61,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `verify`, `restore` and a concurrent `backup` no longer overwrite each other's
   fields in `status.json`.
 - One set that cannot be deleted no longer keeps other expired sets alive.
+- An interrupted `restore` stops at once. It used to wait out the retries of every
+  remaining source.
+- Downloads of a `restore` back off after rate limiting like uploads do.
+- A `restore` checks the free space for unpacked database dumps, not only for the
+  compressed archives, and no longer asks for twice the size of file archives.
+- Restoring Redis/Valkey no longer loads the whole snapshot into memory.
+- A connection that breaks while an upload is verified no longer repeats the dump
+  and the upload.
+- Error codes in `status.json` no longer depend on words such as `auth` or `rclone`
+  in the names of projects and paths.
+- A disk that fills up during a database dump is reported as
+  `INSUFFICIENT_DISK_SPACE`, and the dump is not repeated.
+- A password read from `databases[].password_file` no longer influences the
+  `config_sha256` of the manifest.
 
 ## [1.1.2] - 2026-12-12
 
@@ -243,7 +274,8 @@ remote and can rebuild it from scratch.
 - systemd `gokupper.service` / `gokupper.timer` and `apply-config` to sync
   `schedule.on_calendar` into a timer drop-in.
 
-[Unreleased]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.2...HEAD
+[Unreleased]: https://github.com/GokhanOfficial/Gokupper/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/GokhanOfficial/Gokupper/compare/v1.0.1...v1.1.0

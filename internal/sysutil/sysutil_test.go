@@ -87,9 +87,7 @@ func TestLoggerWritesAndRedacts(t *testing.T) {
 	l.AddSecret("s3cr3t-value")
 	l.AddSecret("ab") // too short to be a secret; ignored
 	l.Printf("backup %s token=abc", "s3cr3t-value")
-	l.Logf("second line")
-	l.Warnf("warning %d", 7)
-	l.Errorf("failure")
+	l.Printf("second line")
 	if err := l.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -101,7 +99,7 @@ func TestLoggerWritesAndRedacts(t *testing.T) {
 	if strings.Contains(s, "s3cr3t-value") || strings.Contains(s, "token=abc") {
 		t.Fatalf("log leaks secrets: %s", s)
 	}
-	for _, want := range []string{"backup ***", "token=***", "second line", "WARN: warning 7", "ERROR: failure"} {
+	for _, want := range []string{"backup ***", "token=***", "second line"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("log missing %q: %s", want, s)
 		}
@@ -153,7 +151,7 @@ func TestLoggerRotates(t *testing.T) {
 	l := NewLogger(dir, 200, nil)
 	line := strings.Repeat("x", 60)
 	for i := 0; i < 20; i++ {
-		l.Printf(line)
+		l.Printf("%s", line)
 	}
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
@@ -178,9 +176,6 @@ func TestLoggerRotates(t *testing.T) {
 func TestLoggerNilSafety(t *testing.T) {
 	var l *Logger
 	l.Printf("no panic")
-	l.Logf("no panic")
-	l.Warnf("no panic")
-	l.Errorf("no panic")
 	l.AddSecret("value")
 	if err := l.Close(); err != nil {
 		t.Fatalf("nil Close = %v", err)

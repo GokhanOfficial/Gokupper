@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"gokupper/internal/backup"
@@ -24,6 +26,7 @@ import (
 	"gokupper/internal/model"
 	"gokupper/internal/rclone"
 	"gokupper/internal/repo"
+	"gokupper/internal/sqlite"
 	"gokupper/internal/status"
 	"gokupper/internal/stream"
 	"gokupper/internal/sysutil"
@@ -93,12 +96,7 @@ func (e *Engine) pf(f string, a ...any) {
 
 // manifestBase is the remote directory a set's archives live in: partial sets
 // written by `backup --source` are stored under partial/, never under sets/.
-func manifestBase(m *model.Manifest) string {
-	if m.Partial {
-		return "partial/" + m.SetID
-	}
-	return repo.SetPath(m.SetID)
-}
+func manifestBase(m *model.Manifest) string { return repo.SetPathFor(m.SetID, m.Partial) }
 
 func (e *Engine) statePath() string {
 	return filepath.Join(e.Home, "state", "restore-"+e.man.SetID+".json")
@@ -266,16 +264,11 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 		if opts.SourceID == "" {
 			resolve = e.Repo.ResolveLatestAvailable
 		}
-		id, m, w, err := resolve(ctx)
+		m, cs, w, err := resolve(ctx)
 		if err != nil {
 			return err
 		}
-		warn = w
-		_, cs, err := e.Repo.LoadManifest(ctx, id)
-		if err != nil {
-			return err
-		}
-		e.man, e.cs = m, cs
+		e.man, e.cs, warn = m, cs, w
 	}
 	if warn != "" {
 		e.pf("WARNING: %s\n", warn)
@@ -341,8 +334,20 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 			failed = append(failed, phase+": "+err.Error())
 		}
 	}
+	interrupted := false
 	do := func(phase string, rs []model.SourceResult, fn func(context.Context, model.SourceResult) error) {
 		for _, r := range rs {
+			if ctx.Err() != nil {
+				if !interrupted {
+					interrupted = true
+					err := errors.New("the remaining sources were not restored; repeat the command with --resume to continue")
+					if len(e.extracting) > 0 {
+						err = interruptedExtraction(slices.Sorted(maps.Keys(e.extracting)))
+					}
+					fail("interrupted", err)
+				}
+				return
+			}
 			if e.done[r.Source.ID] {
 				e.pf("  skip (already restored): %s\n", r.Source.ID)
 				continue
@@ -503,16 +508,14 @@ func (e *Engine) preflight(ctx context.Context, srcs []model.SourceResult) error
 	if e.man.OS != "linux" {
 		return fmt.Errorf("backup was created on %s; only linux is supported", e.man.OS)
 	}
-	var max int64
+	var need uint64
 	// A multi-archive preflight asks the remote for one recursive listing instead
 	// of one Stat - and therefore one rclone process - per archive. On a slow
 	// backend (crypt over a cloud drive) the per-archive form turns a dry run
 	// into a multi-minute wait.
 	sizes := e.remoteSizes(ctx, len(srcs))
 	for _, r := range srcs {
-		if r.Archive.Size > max {
-			max = r.Archive.Size
-		}
+		need = max(need, tmpBytes(r))
 		size, ok := sizes[r.Archive.Path]
 		if !ok {
 			ent, err := e.RC.Stat(ctx, e.base+"/"+r.Archive.Path)
@@ -538,26 +541,27 @@ func (e *Engine) preflight(ctx context.Context, srcs []model.SourceResult) error
 	if err != nil {
 		return err
 	}
-	if free < uint64(max)*2+(uint64(e.Cfg.MinFreeDiskMB)<<20)/4 {
-		return fmt.Errorf("not enough local disk space for the largest archive (%d MiB needed in %s)", (max*2)>>20, tmpDir)
+	need += (uint64(e.Cfg.MinFreeDiskMB) << 20) / 4
+	if free < need {
+		return fmt.Errorf("not enough local disk space to unpack the largest archive (%d MiB needed in %s, %d MiB free)", need>>20, tmpDir, free>>20)
 	}
-	if e.man.Arch != goarch() {
-		e.warnings = append(e.warnings, fmt.Sprintf("architecture differs (backup %s, here %s): custom docker images may not run", e.man.Arch, goarch()))
+	if e.man.Arch != runtime.GOARCH {
+		e.warnings = append(e.warnings, fmt.Sprintf("architecture differs (backup %s, here %s): custom docker images may not run", e.man.Arch, runtime.GOARCH))
 	}
-	need := map[string]bool{toolTar: true}
+	tools := map[string]bool{toolTar: true}
 	needCompose := !e.opts.FilesOnly && e.opts.SourceID == ""
 	if needCompose {
-		need[toolDocker] = true
+		tools[toolDocker] = true
 	}
 	for _, r := range srcs {
 		if r.Source.Kind == model.KindSQLite {
-			need[toolSQLite3] = true
+			tools[toolSQLite3] = true
 		}
 		if usesDocker(r.Source.Kind) {
-			need[toolDocker] = true
+			tools[toolDocker] = true
 		}
 	}
-	missing := hostMissing(need, needCompose)
+	missing := hostMissing(tools, needCompose)
 	if len(missing) == 0 {
 		return nil
 	}
@@ -597,10 +601,20 @@ func (e *Engine) preflight(ctx context.Context, srcs []model.SourceResult) error
 	}
 	// Apt/dnf happily exit 0 for a plugin package that only lands on the next
 	// boot, so the tools are probed again instead of assuming success.
-	if still := hostMissing(need, needCompose); len(still) > 0 {
+	if still := hostMissing(tools, needCompose); len(still) > 0 {
 		return fmt.Errorf("package installation (%s %s) completed but these tools are still missing: %s; install them manually and re-run the restore", pm.Name, strings.Join(pkgs, " "), strings.Join(still, ", "))
 	}
 	return nil
+}
+
+// tmpBytes is the temporary space the restore of r takes. Dumps are unpacked next to the
+// downloaded archive; everything else is unpacked straight to its destination.
+func tmpBytes(r model.SourceResult) uint64 {
+	n := r.Archive.Size
+	if model.IsDatabase(r.Source.Kind) || r.Source.Kind == model.KindSQLite {
+		n += max(r.Archive.RawSize, r.Archive.Size)
+	}
+	return uint64(n)
 }
 
 func (e *Engine) confirm(srcs []model.SourceResult) bool {
@@ -627,7 +641,7 @@ func (e *Engine) plan(srcs []model.SourceResult) {
 		if r.Source.Kind == model.KindVolume {
 			dest = "docker volume " + r.Source.Volume
 		}
-		if isDB(r.Source.Kind) {
+		if model.IsDatabase(r.Source.Kind) {
 			dest = fmt.Sprintf("%s %s in container %s", r.Source.DBType, r.Source.DBName, r.Source.Container)
 		}
 		e.pf("  %-9s %-14s %10d B  -> %s%s\n", r.Source.Kind, r.Source.ID, r.Archive.Size, dest, mark)
@@ -650,36 +664,12 @@ func (e *Engine) plan(srcs []model.SourceResult) {
 	}
 }
 
-func isDB(k string) bool {
-	switch k {
-	case model.KindPostgres, model.KindPostgresGlobals, model.KindMongo, model.KindMySQL, model.KindMySQLUsers, model.KindRedis:
-		return true
-	}
-	return false
-}
-
 func usesDocker(kind string) bool {
-	return kind == model.KindImage || kind == model.KindVolume || isDB(kind)
+	return kind == model.KindImage || kind == model.KindVolume || model.IsDatabase(kind)
 }
 
-func goarch() string {
-	var u syscall.Utsname
-	_ = syscall.Uname(&u)
-	var b []byte
-	for _, c := range u.Machine {
-		if c == 0 {
-			break
-		}
-		b = append(b, byte(c))
-	}
-	switch string(b) {
-	case "x86_64":
-		return "amd64"
-	case "aarch64":
-		return "arm64"
-	}
-	return string(b)
-}
+// fetchBackoff is a variable so tests do not have to wait out a rate limit.
+var fetchBackoff = rclone.NextBackoff
 
 // fetch downloads one archive into tmp and verifies size and SHA-256 BEFORE it is used.
 func (e *Engine) fetch(ctx context.Context, rec *model.ArchiveRecord) (*sysutil.File, error) {
@@ -689,9 +679,15 @@ func (e *Engine) fetch(ctx context.Context, rec *model.ArchiveRecord) (*sysutil.
 	}
 	h := sha256.New()
 	var lastErr error
+	base := time.Duration(e.Cfg.Timeouts.BackoffSeconds) * time.Second
+	backoff := base
 	for attempt := 0; attempt <= e.Cfg.Timeouts.Retries; attempt++ {
 		if attempt > 0 {
-			time.Sleep(time.Duration(e.Cfg.Timeouts.BackoffSeconds) * time.Second << (attempt - 1))
+			backoff = fetchBackoff(base, backoff, lastErr)
+			if err := sysutil.Sleep(ctx, backoff); err != nil {
+				break
+			}
+			backoff *= 2
 		}
 		_, _ = f.Seek(0, 0)
 		_ = f.Truncate(0)
@@ -712,6 +708,9 @@ func (e *Engine) fetch(ctx context.Context, rec *model.ArchiveRecord) (*sysutil.
 				}
 				return f, nil
 			}
+		}
+		if ctx.Err() != nil || errors.Is(lastErr, rclone.ErrNotFound) {
+			break
 		}
 	}
 	f.Remove()
@@ -1049,8 +1048,6 @@ func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error 
 	return nil
 }
 
-const sqliteHeader = "SQLite format 3\x00"
-
 // checkSQLite validates a staged database file. A custom or mapping collation the
 // host's sqlite3 does not know makes quick_check fail on an otherwise intact
 // file, so that failure alone is downgraded to a warning backed by a header
@@ -1061,7 +1058,7 @@ func (e *Engine) checkSQLite(ctx context.Context, r model.SourceResult, path str
 	if err == nil && check == "ok" {
 		return nil
 	}
-	if !collationUnsupported(check) {
+	if !sqlite.UnsupportedCollation(check) {
 		if check == "" && err != nil {
 			check = err.Error()
 		}
@@ -1069,27 +1066,5 @@ func (e *Engine) checkSQLite(ctx context.Context, r model.SourceResult, path str
 	}
 	e.pf("  WARNING: sqlite quick_check skipped for %s (unsupported custom collation: %s)\n", r.Source.Name, check)
 	e.warnings = append(e.warnings, fmt.Sprintf("sqlite quick_check skipped for %s (unsupported custom collation: %s)", r.Source.Name, check))
-	return verifySQLiteHeader(path)
-}
-
-func collationUnsupported(out string) bool {
-	l := strings.ToLower(out)
-	return strings.Contains(l, "no such collation sequence") || strings.Contains(l, "unknown collation")
-}
-
-// verifySQLiteHeader accepts a file only when it starts with the SQLite magic.
-func verifySQLiteHeader(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	buf := make([]byte, len(sqliteHeader))
-	if _, err := io.ReadFull(f, buf); err != nil {
-		return fmt.Errorf("restored sqlite file is unreadable: %w", err)
-	}
-	if string(buf) != sqliteHeader {
-		return errors.New("restored sqlite file is corrupt: missing SQLite header")
-	}
-	return nil
+	return sqlite.CheckHeader(path)
 }

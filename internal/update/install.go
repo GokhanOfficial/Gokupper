@@ -3,8 +3,6 @@ package update
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -235,20 +233,10 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}()
 
 	fmt.Fprintf(out, "update: downloading %s\n", binary.Name)
-	body, err := c.openAsset(ctx, binary)
+	sum, _, err := c.downloadAsset(ctx, binary, f, maxBytes)
 	if err != nil {
 		return nil, err
 	}
-	h := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(body, maxBytes+1))
-	body.Close()
-	if copyErr != nil {
-		return nil, fmt.Errorf("download %s: %w", binary.Name, copyErr)
-	}
-	if n > maxBytes {
-		return nil, fmt.Errorf("%w: %q exceeded %d bytes", ErrAssetTooLarge, binary.Name, maxBytes)
-	}
-	sum := hex.EncodeToString(h.Sum(nil))
 	if sum != expected {
 		return nil, checksumMismatch(binary.Name, expected, sum)
 	}

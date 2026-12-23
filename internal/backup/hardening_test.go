@@ -21,6 +21,7 @@ import (
 	"gokupper/internal/model"
 	"gokupper/internal/rclone"
 	"gokupper/internal/repo"
+	"gokupper/internal/sqlite"
 	"gokupper/internal/status"
 	"gokupper/internal/sysutil"
 )
@@ -359,7 +360,7 @@ exit 1`)
 	cfg.Rclone.AllowUnencrypted = true
 	rc := rclone.New(":crypt:", "", "", nil)
 	var cap Check
-	for _, c := range Preflight(context.Background(), cfg, rc, t.TempDir()) {
+	for _, c := range preflight(context.Background(), cfg, rc, t.TempDir(), false) {
 		if c.Name == "remote-capacity" {
 			cap = c
 		}
@@ -514,8 +515,8 @@ func TestPartialBackupWritesToPartialDirectory(t *testing.T) {
 	if err != nil || len(sets) != 1 || sets[0].ID != first.SetID {
 		t.Fatalf("full set listing = %+v, %v", sets, err)
 	}
-	if latest, _, _, err := r.Repo.ResolveLatest(context.Background()); err != nil || latest != first.SetID {
-		t.Fatalf("a partial set changed latest: %q, %v", latest, err)
+	if latest, _, _, err := r.Repo.ResolveLatest(context.Background()); err != nil || latest.SetID != first.SetID {
+		t.Fatalf("a partial set changed latest: %+v, %v", latest, err)
 	}
 }
 
@@ -651,8 +652,8 @@ exit 1`)
 			r.Cfg.Timeouts.SQLiteBusySeconds = 30
 			db := filepath.Join(t.TempDir(), "app.db")
 			writeSQLiteFixture(t, db, tc.wal)
-			if got := isSQLiteWAL(db); got != tc.wal {
-				t.Fatalf("isSQLiteWAL(%s) = %v, want %v", db, got, tc.wal)
+			if got := sqlite.IsWAL(db); got != tc.wal {
+				t.Fatalf("sqlite.IsWAL(%s) = %v, want %v", db, got, tc.wal)
 			}
 			if err := os.Remove(logPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				t.Fatal(err)
@@ -677,31 +678,6 @@ exit 1`)
 				t.Fatalf("a rollback-journal database must not be capped: %q", got)
 			}
 		})
-	}
-}
-
-// TestSQLiteWALHeaderDetection checks the header probe against real files and junk.
-func TestSQLiteWALHeaderDetection(t *testing.T) {
-	dir := t.TempDir()
-	wal := filepath.Join(dir, "wal.db")
-	roll := filepath.Join(dir, "rollback.db")
-	junk := filepath.Join(dir, "junk.db")
-	writeSQLiteFixture(t, wal, true)
-	writeSQLiteFixture(t, roll, false)
-	if err := os.WriteFile(junk, []byte("not a database"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if !isSQLiteWAL(wal) {
-		t.Fatal("WAL header was not detected")
-	}
-	if isSQLiteWAL(roll) {
-		t.Fatal("rollback-journal header was misread as WAL")
-	}
-	if isSQLiteWAL(junk) {
-		t.Fatal("a non-SQLite file was misread as WAL")
-	}
-	if isSQLiteWAL(filepath.Join(dir, "missing.db")) {
-		t.Fatal("a missing file was misread as WAL")
 	}
 }
 

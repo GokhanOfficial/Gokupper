@@ -42,9 +42,8 @@ func TestUploadGzipLevel1AndChecksum(t *testing.T) {
 	if hex.EncodeToString(sum[:]) != res.SHA256 || int64(len(b)) != res.Size {
 		t.Fatal("checksum/size computed on the stream differs from the stored object")
 	}
-	lvl, _ := GzipHeaderLevel(bytesReader(b))
-	if lvl != 4 {
-		t.Fatalf("gzip header says level flag %d, want 4 (fastest, level 1)", lvl)
+	if xfl := b[8]; xfl != 4 {
+		t.Fatalf("gzip header says level flag %d, want 4 (fastest, level 1)", xfl)
 	}
 	if _, err := gzip.NewReader(bytesReader(b)); err != nil {
 		t.Fatal(err)
@@ -227,58 +226,6 @@ func TestCleanRel(t *testing.T) {
 	}
 }
 
-func gzipBytes(t *testing.T, level int) []byte {
-	t.Helper()
-	var buf gzipBuffer
-	w, err := gzip.NewWriterLevel(&buf, level)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write([]byte("hello hello hello")); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.b
-}
-
-type gzipBuffer struct{ b []byte }
-
-func (g *gzipBuffer) Write(p []byte) (int, error) {
-	g.b = append(g.b, p...)
-	return len(p), nil
-}
-
-func TestGzipHeaderLevel(t *testing.T) {
-	cases := []struct {
-		name  string
-		level int
-		want  byte
-	}{
-		{"fastest is level 1", 1, 4},
-		{"default keeps xfl zero", 5, 0},
-		{"best compression is level 9", 9, 2},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := GzipHeaderLevel(bytesReader(gzipBytes(t, tc.level)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != tc.want {
-				t.Fatalf("XFL = %d, want %d for level %d", got, tc.want, tc.level)
-			}
-		})
-	}
-	if _, err := GzipHeaderLevel(bytesReader([]byte("plain text, not gzip"))); err == nil {
-		t.Fatal("non-gzip input must fail")
-	}
-	if _, err := GzipHeaderLevel(bytesReader([]byte{0x1f, 0x8b})); err == nil {
-		t.Fatal("truncated header must fail")
-	}
-}
-
 func fakeBin(t *testing.T, script string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "fake")
@@ -324,7 +271,7 @@ func TestRcloneFailureReportedOverBrokenPipe(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected failure")
 	}
-	if !rclone.IsRateLimited(err) || !strings.Contains(err.Error(), "rclone rcat failed") {
+	if !rclone.IsRateLimited(err) || !strings.Contains(err.Error(), "rclone rcat: exit 1") {
 		t.Fatalf("rclone root cause not surfaced: %v", err)
 	}
 }

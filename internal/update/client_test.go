@@ -52,12 +52,6 @@ func (r *recorder) paths() []string {
 	return out
 }
 
-func (r *recorder) count() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.reqs)
-}
-
 // testClient returns a client pointed at an httptest server over plain HTTP.
 func testClient(t *testing.T, base string, hosts ...string) *Client {
 	t.Helper()
@@ -537,8 +531,8 @@ func TestNewClientDefaults(t *testing.T) {
 			t.Fatalf("AllowedHosts[%d] = %q, want %q", i, c.AllowedHosts[i], want[i])
 		}
 	}
-	if !strings.HasPrefix(c.UserAgent, "gokupper/") {
-		t.Errorf("UserAgent = %q, want gokupper/<version>", c.UserAgent)
+	if !strings.HasPrefix(c.UserAgent, "gokupper") {
+		t.Errorf("UserAgent = %q, want gokupper", c.UserAgent)
 	}
 }
 

@@ -14,15 +14,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"gokupper/internal/sysutil"
 )
 
 var ErrNotFound = errors.New("rclone: not found")
-
-// IsNotFound reports whether err means the remote object or directory is absent.
-func IsNotFound(err error) bool { return errors.Is(err, ErrNotFound) }
 
 type Client struct {
 	Bin        string
@@ -32,10 +30,19 @@ type Client struct {
 	Extra      []string
 	Retries    int
 	Backoff    time.Duration
+
+	// noSHA256 is set (atomically) once the backend said that it has no SHA-256 at all, as every
+	// crypt remote does. Asking again would cost one rclone process per archive.
+	noSHA256 uint32
 }
 
 func New(remote, base, cfgFile string, extra []string) *Client {
 	return &Client{Bin: "rclone", Remote: remote, Base: base, ConfigFile: cfgFile, Extra: extra, Retries: 2, Backoff: 5 * time.Second}
+}
+
+// At returns a client for another repository that uses the same rclone settings.
+func (c *Client) At(remote, base string) *Client {
+	return &Client{Bin: c.Bin, Remote: remote, Base: base, ConfigFile: c.ConfigFile, Extra: c.Extra, Retries: c.Retries, Backoff: c.Backoff}
 }
 
 // NormalizeRemote makes "name" -> "name:".
@@ -80,51 +87,51 @@ func (e *CmdError) Error() string {
 	return fmt.Sprintf("rclone %s: exit %d: %s", e.Args, e.Code, strings.TrimSpace(e.Stderr))
 }
 
-func (c *Client) run(ctx context.Context, stdin io.Reader, stdout io.Writer, sub ...string) error {
-	args := c.base(sub...)
-	cmd := exec.CommandContext(ctx, c.Bin, args...)
+// NewCmdError describes a failed rclone process: err is what exec returned.
+func NewCmdError(sub string, err error, stderr string) *CmdError {
+	code := -1
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		code = ee.ExitCode()
+	}
+	if strings.TrimSpace(stderr) == "" {
+		stderr = err.Error() // rclone was killed or did not start
+	}
+	return &CmdError{Args: sub, Code: code, Stderr: stderr}
+}
+
+// notFound reports rclone's exit codes for a missing directory or file.
+func (e *CmdError) notFound() bool { return e.Code == 3 || e.Code == 4 }
+
+func (c *Client) exec(ctx context.Context, stdin io.Reader, stdout io.Writer, sub ...string) *CmdError {
+	cmd := exec.CommandContext(ctx, c.Bin, c.base(sub...)...)
 	cmd.Stdin = stdin
+	cmd.Stdout = stdout
 	errb := sysutil.NewLimitedBuffer(4096)
 	cmd.Stderr = errb
-	var out bytes.Buffer
-	if stdout != nil {
-		cmd.Stdout = stdout
-	} else {
-		cmd.Stdout = &out
-	}
-	err := cmd.Run()
-	if err != nil {
-		code := -1
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			code = ee.ExitCode()
-		}
-		if code == 3 || code == 4 || strings.Contains(errb.String(), "directory not found") || strings.Contains(errb.String(), "object not found") {
-			return ErrNotFound
-		}
-		return &CmdError{Args: sub[0], Code: code, Stderr: errb.String()}
+	if err := cmd.Run(); err != nil {
+		return NewCmdError(sub[0], err, errb.String())
 	}
 	return nil
 }
 
+// run is exec for commands that work on a single object or directory.
+func (c *Client) run(ctx context.Context, stdin io.Reader, stdout io.Writer, sub ...string) error {
+	ce := c.exec(ctx, stdin, stdout, sub...)
+	if ce == nil {
+		return nil
+	}
+	if ce.notFound() || strings.Contains(ce.Stderr, "directory not found") || strings.Contains(ce.Stderr, "object not found") {
+		return ErrNotFound
+	}
+	return ce
+}
+
 // out runs rclone and captures stdout.
 func (c *Client) out(ctx context.Context, sub ...string) ([]byte, error) {
-	args := c.base(sub...)
-	cmd := exec.CommandContext(ctx, c.Bin, args...)
 	var out bytes.Buffer
-	errb := sysutil.NewLimitedBuffer(4096)
-	cmd.Stdout = &out
-	cmd.Stderr = errb
-	if err := cmd.Run(); err != nil {
-		code := -1
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			code = ee.ExitCode()
-		}
-		if code == 3 || code == 4 || strings.Contains(errb.String(), "directory not found") || strings.Contains(errb.String(), "object not found") {
-			return nil, ErrNotFound
-		}
-		return nil, &CmdError{Args: sub[0], Code: code, Stderr: errb.String()}
+	if err := c.run(ctx, nil, &out, sub...); err != nil {
+		return nil, err
 	}
 	return out.Bytes(), nil
 }
@@ -189,8 +196,8 @@ func NextBackoff(base, cur time.Duration, err error) time.Duration {
 	return time.Duration(jittered)
 }
 
-// retry runs fn with exponential backoff (not for streaming uploads).
-func (c *Client) retry(ctx context.Context, fn func() error) error {
+// Retry runs fn with exponential backoff (not for streaming uploads). A missing object is final.
+func (c *Client) Retry(ctx context.Context, fn func() error) error {
 	var err error
 	d := c.Backoff
 	for i := 0; i <= c.Retries; i++ {
@@ -200,10 +207,8 @@ func (c *Client) retry(ctx context.Context, fn func() error) error {
 		}
 		if i < c.Retries {
 			d = NextBackoff(c.Backoff, d, err)
-			select {
-			case <-time.After(d):
-			case <-ctx.Done():
-				return ctx.Err()
+			if err := sysutil.Sleep(ctx, d); err != nil {
+				return err
 			}
 			d *= 2
 		}
@@ -223,7 +228,7 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 
 // RcatCmd prepares `rclone rcat` for a streaming upload. Caller owns the process lifecycle.
 func (c *Client) RcatCmd(ctx context.Context, rel string) (*exec.Cmd, io.WriteCloser, *sysutil.LimitedBuffer, error) {
-	args := c.base(append([]string{"rcat"}, c.Full(rel))...)
+	args := c.base("rcat", c.Full(rel))
 	cmd := exec.CommandContext(ctx, c.Bin, args...)
 	errb := sysutil.NewLimitedBuffer(4096)
 	cmd.Stderr = errb
@@ -236,8 +241,8 @@ func (c *Client) RcatCmd(ctx context.Context, rel string) (*exec.Cmd, io.WriteCl
 
 // PutBytes uploads small content (JSON documents) with retries.
 func (c *Client) PutBytes(ctx context.Context, rel string, data []byte) error {
-	return c.retry(ctx, func() error {
-		return c.run(ctx, bytes.NewReader(data), nil, append([]string{"rcat"}, c.Full(rel))...)
+	return c.Retry(ctx, func() error {
+		return c.run(ctx, bytes.NewReader(data), nil, "rcat", c.Full(rel))
 	})
 }
 
@@ -249,7 +254,7 @@ func (c *Client) Cat(ctx context.Context, rel string, w io.Writer) error {
 // GetBytes downloads a small object.
 func (c *Client) GetBytes(ctx context.Context, rel string) ([]byte, error) {
 	var buf bytes.Buffer
-	err := c.retry(ctx, func() error { buf.Reset(); return c.Cat(ctx, rel, &buf) })
+	err := c.Retry(ctx, func() error { buf.Reset(); return c.Cat(ctx, rel, &buf) })
 	return buf.Bytes(), err
 }
 
@@ -261,15 +266,41 @@ type Entry struct {
 	ModTime string `json:"ModTime"`
 }
 
+// CopyTo downloads the listed files (relative to rel) into the local directory dir with one
+// rclone process. Files that do not exist are left out without an error. After any other error,
+// the files that could be read are in dir nevertheless.
+func (c *Client) CopyTo(ctx context.Context, rel string, files []string, dir string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	list := strings.Join(files, "\n") + "\n"
+	return c.Retry(ctx, func() error {
+		// A message about one missing object can come with a failure of the others, so only the
+		// exit code counts here.
+		if ce := c.exec(ctx, strings.NewReader(list), nil, "copy", "--files-from-raw", "-", "--no-traverse", c.Full(rel), dir); ce != nil && !ce.notFound() {
+			return ce
+		}
+		return nil
+	})
+}
+
 // List lists rel (non-recursive unless recursive).
 func (c *Client) List(ctx context.Context, rel string, recursive bool) ([]Entry, error) {
-	args := []string{"lsjson"}
 	if recursive {
-		args = append(args, "-R")
+		return c.list(ctx, "-R", c.Full(rel))
 	}
-	args = append(args, c.Full(rel))
+	return c.list(ctx, c.Full(rel))
+}
+
+// ListDepth lists rel and the directories below it, depth levels in total.
+func (c *Client) ListDepth(ctx context.Context, rel string, depth int) ([]Entry, error) {
+	return c.list(ctx, "-R", "--max-depth", strconv.Itoa(depth), c.Full(rel))
+}
+
+func (c *Client) list(ctx context.Context, args ...string) ([]Entry, error) {
+	args = append([]string{"lsjson"}, args...)
 	var ents []Entry
-	err := c.retry(ctx, func() error {
+	err := c.Retry(ctx, func() error {
 		b, err := c.out(ctx, args...)
 		if err != nil {
 			return err
@@ -297,10 +328,16 @@ func (c *Client) Stat(ctx context.Context, rel string) (*Entry, error) {
 
 // Sha256 asks the backend for a SHA-256. supported=false if the backend lacks it.
 func (c *Client) Sha256(ctx context.Context, rel string) (sum string, supported bool, err error) {
+	if atomic.LoadUint32(&c.noSHA256) != 0 {
+		return "", false, nil
+	}
 	b, err := c.out(ctx, "hashsum", "sha256", c.Full(rel))
 	if err != nil {
 		var ce *CmdError
 		if errors.As(err, &ce) {
+			if strings.Contains(ce.Stderr, "hash type not supported") {
+				atomic.StoreUint32(&c.noSHA256, 1)
+			}
 			return "", false, nil
 		}
 		return "", false, err
@@ -313,7 +350,7 @@ func (c *Client) Sha256(ctx context.Context, rel string) (sum string, supported 
 }
 
 func (c *Client) DeleteFile(ctx context.Context, rel string) error {
-	err := c.retry(ctx, func() error { _, e := c.out(ctx, "deletefile", c.Full(rel)); return e })
+	err := c.Retry(ctx, func() error { _, e := c.out(ctx, "deletefile", c.Full(rel)); return e })
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -325,15 +362,10 @@ func (c *Client) Purge(ctx context.Context, rel string) error {
 	if rel == "" || rel == "." || rel == "/" {
 		return errors.New("refusing to purge repository root")
 	}
-	err := c.retry(ctx, func() error { _, e := c.out(ctx, "purge", c.Full(rel)); return e })
+	err := c.Retry(ctx, func() error { _, e := c.out(ctx, "purge", c.Full(rel)); return e })
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
-	return err
-}
-
-func (c *Client) Mkdir(ctx context.Context, rel string) error {
-	_, err := c.out(ctx, "mkdir", c.Full(rel))
 	return err
 }
 
@@ -377,22 +409,6 @@ func (c *Client) About(ctx context.Context) (*About, error) {
 		a.Free = nil
 	}
 	return &a, nil
-}
-
-// Size returns the byte size of rel only (Gokupper archives, not the whole remote).
-func (c *Client) Size(ctx context.Context, rel string) (count, bytesTotal int64, err error) {
-	b, err := c.out(ctx, "size", "--json", c.Full(rel))
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return 0, 0, nil
-		}
-		return 0, 0, err
-	}
-	var r struct{ Count, Bytes int64 }
-	if err := json.Unmarshal(b, &r); err != nil {
-		return 0, 0, err
-	}
-	return r.Count, r.Bytes, nil
 }
 
 // ListRemotes returns configured remotes ("name:").

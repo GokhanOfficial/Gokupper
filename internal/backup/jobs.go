@@ -17,6 +17,7 @@ import (
 	"gokupper/internal/discover"
 	"gokupper/internal/dockerx"
 	"gokupper/internal/model"
+	"gokupper/internal/sqlite"
 	"gokupper/internal/stream"
 	"gokupper/internal/sysutil"
 )
@@ -180,6 +181,13 @@ func (r *Runner) prepConfig() (*prepared, error) {
 	return &prepared{stream.FilesProducer(entries), func() {}}, nil
 }
 
+// note adds a note to a source while other jobs may be reading the inventory.
+func (r *Runner) note(s *model.Source, text string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s.Note(text)
+}
+
 // inventorySources returns a copy of the discovered sources taken under r.mu. Stage workers
 // mutate s.State, s.Reason and s.Notes while holding r.mu, so inventory.json must never marshal
 // the live pointers (P2-4: data race under max_concurrent > 1).
@@ -321,7 +329,7 @@ func (r *Runner) prepSQLite(ctx context.Context, s *model.Source) (*prepared, er
 	// quote-free file name from os.CreateTemp (GK-15: never interpolate quotes into .backup).
 	base := filepath.Base(tmp)
 	timeoutMS := r.sqliteBusyMS()
-	if !sqliteReadersOK(ctx, s.Path) && isSQLiteWAL(s.Path) {
+	if !sqliteReadersOK(ctx, s.Path) && sqlite.IsWAL(s.Path) {
 		// Only on a WAL database is a blocked reader proof of a permanent exclusive lock
 		// (Anki-style locking_mode=EXCLUSIVE): no normal write transaction ever blocks a
 		// -readonly reader there. Such a lock never yields to the busy timeout, so do not stall
@@ -336,7 +344,7 @@ func (r *Runner) prepSQLite(ctx context.Context, s *model.Source) (*prepared, er
 	eb := sysutil.NewLimitedBuffer(2048)
 	cmd.Stderr, cmd.Stdout = eb, eb
 	if err := cmd.Run(); err != nil {
-		if !isLockedMessage(eb.String()) {
+		if !sqlite.IsLocked(eb.String()) {
 			return fail(fmt.Errorf("sqlite3 .backup failed: %v: %s", err, eb.String()))
 		}
 		if cerr := r.sqliteLockedFallback(s, tmp); cerr != nil {
@@ -352,11 +360,11 @@ func (r *Runner) prepSQLite(ctx context.Context, s *model.Source) (*prepared, er
 	integrity := check + ":ok"
 	switch {
 	case err == nil && outStr == "ok":
-	case unsupportedCollation(outStr):
+	case sqlite.UnsupportedCollation(outStr):
 		// The page copy is intact; only the CLI lacks the application's loadable collation
 		// extension (Anki's "unicase"). Failing here would lose a perfectly good snapshot.
 		integrity = check + ":skipped-unsupported-collation"
-		s.Note("sqlite " + check + " skipped: database uses custom collation (" + firstLine(outStr) + ")")
+		r.note(s, "sqlite "+check+" skipped: database uses custom collation ("+firstLine(outStr)+")")
 	default:
 		return fail(fmt.Errorf("sqlite %s failed on the backup copy: %s", check, outStr))
 	}
@@ -386,13 +394,13 @@ func (r *Runner) sqliteBusyMS() int {
 // sqliteReadersOK probes the database with a short read-only connection. A normal write
 // transaction on a WAL database never blocks a reader, so a locked probe there means the lock is
 // exclusive and permanent (Anki-style locking_mode=EXCLUSIVE) instead of transient. The caller
-// must only draw that conclusion when isSQLiteWAL reports true (P2-1).
+// must only draw that conclusion when sqlite.IsWAL reports true (P2-1).
 func sqliteReadersOK(ctx context.Context, path string) bool {
 	out, err := exec.CommandContext(ctx, "sqlite3", "-readonly", path, ".timeout 5000", "PRAGMA schema_version;").CombinedOutput()
 	if err == nil {
 		return true
 	}
-	return !isLockedMessage(string(out))
+	return !sqlite.IsLocked(string(out))
 }
 
 // sqliteLockedFallback copies the database file byte-for-byte when sqlite.locked_fallback is
@@ -424,53 +432,11 @@ func (r *Runner) sqliteLockedFallback(s *model.Source, tmp string) error {
 	if err := dst.Close(); err != nil {
 		return err
 	}
-	if err := checkSQLiteHeader(tmp); err != nil {
+	if err := sqlite.CheckHeader(tmp); err != nil {
 		return err
 	}
-	s.Note("sqlite locked fallback copy used (exclusive lock held, -wal empty)")
+	r.note(s, "sqlite locked fallback copy used (exclusive lock held, -wal empty)")
 	return nil
-}
-
-// isSQLiteWAL reports whether the database file uses the WAL journal mode, read from the 100-byte
-// SQLite header: write version and read version are both 2 in WAL mode, 1 in rollback-journal
-// mode. An unreadable or non-SQLite file is reported as "not WAL", which only keeps the
-// conservative full busy timeout.
-func isSQLiteWAL(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	h := make([]byte, 100)
-	if _, err := io.ReadFull(f, h); err != nil {
-		return false
-	}
-	if string(h[:16]) != "SQLite format 3\x00" {
-		return false
-	}
-	return h[18] == 2 && h[19] == 2
-}
-
-// checkSQLiteHeader rejects anything that is not a SQLite database file.
-func checkSQLiteHeader(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	h := make([]byte, 16)
-	if _, err := io.ReadFull(f, h); err != nil {
-		return fmt.Errorf("copied database is unreadable: %w", err)
-	}
-	if string(h) != "SQLite format 3\x00" {
-		return errors.New("copied file is not a SQLite database")
-	}
-	return nil
-}
-
-func isLockedMessage(msg string) bool {
-	m := strings.ToLower(msg)
-	return strings.Contains(m, "database is locked") || strings.Contains(m, "database table is locked")
 }
 
 // checkNestedMounts fails a source when a filesystem was mounted below it after discovery: tar
@@ -486,11 +452,6 @@ func (r *Runner) checkNestedMounts(s *model.Source) error {
 		}
 	}
 	return nil
-}
-
-func unsupportedCollation(msg string) bool {
-	m := strings.ToLower(msg)
-	return strings.Contains(m, "no such collation sequence") || strings.Contains(m, "unknown collation")
 }
 
 func sidecarsOf(p string) []string {

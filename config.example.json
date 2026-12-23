@@ -40,6 +40,7 @@
     "incomplete_max_age_days": 7
   },
   "timeouts": { "archive_seconds": 21600, "retries": 2, "backoff_seconds": 5, "sqlite_busy_seconds": 300 },
+  "verify_upload": "reread",
   "max_concurrent": 1,
   "min_free_disk_mb": 1024,
   "restore": { "install_packages": false, "apply_system_config": false, "health_timeout_seconds": 120 },

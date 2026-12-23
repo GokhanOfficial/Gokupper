@@ -55,7 +55,7 @@ type SQLite struct {
 	SkipDirs []string `json:"skip_dirs"`
 	// LockedFallback controls what happens when a SQLite file stays write-locked
 	// longer than timeouts.sqlite_busy_seconds: "" or "fail" (default) fails the
-	// source, "copy" copies the database file (possibly inconsistent) instead.
+	// source, "copy" copies the database file instead when -wal and -journal are empty.
 	LockedFallback string `json:"locked_fallback,omitempty"`
 }
 
@@ -127,6 +127,15 @@ type Update struct {
 	AllowPrerelease bool   `json:"allow_prerelease,omitempty"`
 }
 
+// How an uploaded archive is verified.
+const (
+	// VerifyReread downloads every archive again and compares its SHA-256.
+	VerifyReread = "reread"
+	// VerifySize relies on the checksum rclone compares during the upload and only checks, with
+	// one listing before the set is committed, that every archive exists with the right size.
+	VerifySize = "size"
+)
+
 type Config struct {
 	SchemaVersion int          `json:"schema_version"`
 	Rclone        Rclone       `json:"rclone"`
@@ -142,6 +151,7 @@ type Config struct {
 	Compression   int          `json:"gzip_level"`
 	Retention     Retention    `json:"retention"`
 	Timeouts      Timeouts     `json:"timeouts"`
+	VerifyUpload  string       `json:"verify_upload"`
 	MaxConcurrent int          `json:"max_concurrent"`
 	MinFreeDiskMB int64        `json:"min_free_disk_mb"`
 	Restore       Restore      `json:"restore"`
@@ -150,7 +160,7 @@ type Config struct {
 	Update        Update       `json:"update"`
 }
 
-// Default returns the baseline configuration (PROMPT §3, §13).
+// Default returns the baseline configuration.
 // It contains no server-, project- or volume-specific names: everything the
 // operator cares about is meant to be configured, not shipped.
 func Default() *Config {
@@ -179,6 +189,7 @@ func Default() *Config {
 			PartialDaily: 7, IncompleteKeepMax: 3, IncompleteMaxAgeDays: 7,
 		},
 		Timeouts:      Timeouts{ArchiveSeconds: 6 * 3600, Retries: 2, BackoffSeconds: 5, SQLiteBusySeconds: 300},
+		VerifyUpload:  VerifyReread,
 		MaxConcurrent: 1,
 		MinFreeDiskMB: 1024,
 		Restore:       Restore{HealthTimeoutSeconds: 120},
@@ -271,6 +282,13 @@ func (c *Config) Validate() error {
 	}
 	if c.Retention.IncompleteMaxAgeDays < 0 {
 		c.Retention.IncompleteMaxAgeDays = 7
+	}
+	switch c.VerifyUpload {
+	case VerifyReread, VerifySize:
+	case "":
+		c.VerifyUpload = VerifyReread
+	default:
+		return fmt.Errorf("verify_upload must be %q or %q", VerifyReread, VerifySize)
 	}
 	switch c.SQLite.LockedFallback {
 	case "", "fail", "copy":

@@ -342,6 +342,7 @@ Top-level keys:
 | `gzip_level` | int | 1..9, default 1 (throughput over ratio) |
 | `retention` | object | GFS policy and incomplete-set limits |
 | `timeouts` | object | Archive, retry and lock timeouts |
+| `verify_upload` | string | `"reread"` (default) or `"size"`, see [`verify_upload`](#verify_upload) |
 | `max_concurrent` | int | Parallel archive jobs |
 | `min_free_disk_mb` | int | Abort before running out of local space |
 | `restore` | object | Restore-time package/health behaviour |
@@ -470,6 +471,20 @@ pause new archive uploads for at least 30 seconds. A numeric `Retry-After`
 can extend the delay up to five minutes. A configured base above five minutes
 takes precedence. If an archive exhausts its retries with a rate-limit error,
 it gets one extra attempt after the other independent archives finish.
+
+### `verify_upload`
+
+How a backup checks what it uploaded:
+
+- `"reread"` (default) downloads every archive again and compares its sha256. This
+  proves that the stored data can be read and decrypted, but it transfers
+  everything twice and is usually the longest part of a run. Remotes with sha256
+  support are asked for the hash instead.
+- `"size"` checks with one listing, before the set is committed, that every archive
+  exists with the right size. The content is only covered by the checksum that
+  rclone itself compares after an upload. A crypt remote does that when the storage
+  below it has a hash for the object: Google Drive does, plain WebDAV, FTP and large
+  S3 uploads usually do not. Run `gokupper verify` regularly if you choose this.
 
 ### `restore`
 

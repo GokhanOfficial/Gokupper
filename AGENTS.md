@@ -1,7 +1,7 @@
 # Gokupper — Agent Guide
 
 Single static Linux (`amd64`/`arm64`) backup and disaster-recovery CLI for Docker hosts.
-Pure Go 1.22 stdlib with **zero third-party Go modules** (`CGO_ENABLED=0`, `-trimpath`, `-s -w`); host tools (`rclone`, GNU `tar`, `docker`, `sqlite3`, container DB CLIs via `docker exec`) are invoked, never vendored.
+Pure Go stdlib (version and toolchain pinned in `go.mod`) with **zero third-party Go modules** (`CGO_ENABLED=0`, `-trimpath`, `-s -w`); host tools (`rclone`, GNU `tar`, `docker`, `sqlite3`, container DB CLIs via `docker exec`) are invoked, never vendored.
 
 ## Module Map
 - `main.go` — CLI dispatch (`backup`, `discover`, `restore`, `list`, `status`, `verify`, `retention`, `doctor`, `apply-config`, `update`, `version`) and exit codes (`0` ok, `1` fatal, `2` usage, `3` incomplete backup or update available).
@@ -9,6 +9,7 @@ Pure Go 1.22 stdlib with **zero third-party Go modules** (`CGO_ENABLED=0`, `-tri
 - `internal/restore` — phased DR (files → images → volumes → DBs → apps), `safetar.ValidateArchive`, `--root` (files only), multi-distro `--install-deps`.
 - `internal/repo` — remote layout (`sets/`, `partial/`, `.gokupper-set`, two-phase commit, `latest.json` hint), verification, GFS + partial/incomplete retention.
 - `internal/discover` & `internal/dbs` — Docker/bind/SQLite (`O_NOFOLLOW`) discovery; PostgreSQL, MySQL/MariaDB, MongoDB, Redis/Valkey adapters.
+- `internal/sqlite` — SQLite file header and `sqlite3` CLI message helpers shared by discovery, backup and restore.
 - `internal/stream`, `internal/rclone`, `internal/dockerx` — tar/cmd streaming pipelines, rclone client (`extra_flags` propagated to all calls), Docker CLI wrapper.
 - `internal/config`, `internal/status`, `internal/sysutil`, `internal/model`, `internal/update` — strict JSON config, anonymous `status.json`, flock/atomic writes/redacting logger, GitHub Releases self-updater.
 
@@ -18,9 +19,12 @@ Pure Go 1.22 stdlib with **zero third-party Go modules** (`CGO_ENABLED=0`, `-tri
 - **Live deployment:** static CLI + systemd timers under `/opt/gokupper` (not Docker Compose / GHCR). Upgrade hosts from GitHub Releases via `gokupper update --yes` or `install.sh`.
 
 ## Architectural & Safety Invariants
-- **Zero Go dependencies:** keep `go.mod` stdlib-only.
+- **Zero Go dependencies:** keep `go.mod` stdlib-only. Its `toolchain` line decides which Go builds the releases; keep it on a supported, patched version (`govulncheck` must report nothing).
 - **Mandatory encryption:** non-`crypt` rclone remotes are a fatal preflight error unless `allow_unencrypted_remote: true` (testing only).
 - **Streaming & two-phase commit:** stream tar directly to rclone (only DB/SQLite dumps use `<home>/tmp` `0700`). Commit order: `.gokupper-set` → verified archives → `manifest.json` + `checksums.json` → `complete.json` → `latest.json`. `backup --source` writes under `partial/` and must never update `latest.json`.
+- **Remote process budget:** every rclone call is a process that takes seconds on a cloud remote. Per archive a backup runs one `rcat` and one `cat`; everything else (listings, commit documents) must stay a constant number of calls per command: use `Repo.LoadSets`, `SetsIn` and `Sizes` instead of loops over `List`/`GetBytes`.
+- **Upload verification:** `verify_upload` defaults to `reread` (SHA-256 of the stored object). `size` must still prove every archive with one listing before the commit documents are written. A failed read is retried on its own; it never triggers a second upload by itself.
+- **Status codes:** `classify` works on error types (`rclone.CmdError`, `dockerx.ExecError`, `repo.ErrVerification`), never on message text, which quotes user paths and names. Wrap with `%w`.
 - **Exit code 3 contract:** `gokupper.service` omits `3` from `SuccessExitStatus` so incomplete backups alert; `gokupper-update.service` allows `0 3` for `update --check`.
 - **Config & read-only hygiene:** `config.Load` enforces `0600`, rejects unknown keys, and `Save` writes atomically. Read-only commands (`list`, `status`, `doctor`, `verify --quick`, `--dry-run`, `update --check`) must use `config.LoadReadOnly` and never chmod `config.json` or create `state/`/`logs/`/`tmp/`.
 - **Concurrency & locking:** `backup` and `update` coordinate on `state/gokupper.lock`; `max_concurrent` is clamped to `16`.

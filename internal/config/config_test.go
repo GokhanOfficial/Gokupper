@@ -505,3 +505,16 @@ func TestSaveCreatesParentDirectory(t *testing.T) {
 		t.Fatalf("stat: %v mode %o", err, st.Mode().Perm())
 	}
 }
+
+func TestVerifyUpload(t *testing.T) {
+	for in, want := range map[string]string{"": VerifyReread, "reread": VerifyReread, "size": VerifySize, "none": "invalid"} {
+		c := Default()
+		c.VerifyUpload = in
+		if err := c.Validate(); (err == nil) != (want != "invalid") || (err == nil && c.VerifyUpload != want) {
+			t.Errorf("verify_upload %q: %q, %v", in, c.VerifyUpload, err)
+		}
+	}
+	if Default().VerifyUpload != VerifyReread {
+		t.Error("archives must be read back unless the operator opts out")
+	}
+}

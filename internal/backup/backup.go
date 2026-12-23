@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +20,7 @@ import (
 	"time"
 
 	"gokupper/internal/config"
+	"gokupper/internal/dbs"
 	"gokupper/internal/discover"
 	"gokupper/internal/dockerx"
 	"gokupper/internal/model"
@@ -66,21 +70,26 @@ type Runner struct {
 	markerWritten bool
 }
 
+// classify maps an error to its anonymous status code. It relies on error types: messages quote
+// paths, container and database names, so words like "auth" or "rclone" in them prove nothing.
 func classify(err error) string {
-	if errors.Is(err, ErrDatabaseLocked) {
-		return status.ErrDatabaseLocked
-	}
-	s := strings.ToLower(err.Error())
+	var rcloneErr *rclone.CmdError
 	switch {
-	case errors.Is(err, ErrLocalDisk) || strings.Contains(s, "insufficient_disk_space"):
+	case errors.Is(err, ErrDatabaseLocked):
+		return status.ErrDatabaseLocked
+	case errors.Is(err, ErrLocalDisk) || errors.Is(err, syscall.ENOSPC):
 		return status.ErrDiskSpace
-	case strings.Contains(s, "verification failed") || strings.Contains(s, "mismatch") || strings.Contains(s, "remote object missing"):
+	case errors.Is(err, repo.ErrVerification):
 		return status.ErrVerificationFailed
-	case strings.Contains(s, "quota") || strings.Contains(s, "insufficient storage") || (strings.Contains(s, "rclone") && strings.Contains(s, "no space")):
-		return status.ErrRemoteFull
-	case strings.Contains(s, "rclone"):
+	case errors.As(err, &rcloneErr):
+		s := strings.ToLower(rcloneErr.Stderr)
+		if strings.Contains(s, "quota") || strings.Contains(s, "insufficient storage") || strings.Contains(s, "no space") {
+			return status.ErrRemoteFull
+		}
 		return status.ErrStorageUnavailable
-	case strings.Contains(s, "auth"):
+	case errors.Is(err, rclone.ErrNotFound):
+		return status.ErrStorageUnavailable
+	case dbs.AuthFailed(err):
 		return status.ErrAuthFailed
 	}
 	return status.ErrBackupFailed
@@ -158,7 +167,7 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 			r.Status.AddError(status.ErrBackupFailed)
 			r.finishFailed(start)
 		}
-		return nil, fmt.Errorf("Docker discovery is incomplete: %s", inv.DockerErr)
+		return nil, fmt.Errorf("docker discovery is incomplete: %s", inv.DockerErr)
 	}
 	if partial {
 		want, selected := map[string]bool{}, map[string]bool{}
@@ -181,7 +190,7 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 				r.Status.AddError(status.ErrBackupFailed)
 				r.finishFailed(start)
 			}
-			return nil, fmt.Errorf("unknown source id(s): %v (see `gokupper discover`)", keys(want))
+			return nil, fmt.Errorf("unknown source id(s): %v (see `gokupper discover`)", slices.Sorted(maps.Keys(want)))
 		}
 		plan = sel
 	}
@@ -237,7 +246,7 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 		var jobs []*model.Source
 		for _, s := range plan {
-			if s.State == model.StateDetected && contains(kinds, s.Kind) {
+			if s.State == model.StateDetected && slices.Contains(kinds, s.Kind) {
 				if pendingParents[s.ID] {
 					// The parent must know whether to include the SQLite files.
 					lateFiles = append(lateFiles, s)
@@ -264,24 +273,6 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 	return result, err
-}
-
-func keys(m map[string]bool) []string {
-	var k []string
-	for x := range m {
-		k = append(k, x)
-	}
-	sort.Strings(k)
-	return k
-}
-
-func contains(l []string, s string) bool {
-	for _, x := range l {
-		if x == s {
-			return true
-		}
-	}
-	return false
 }
 
 func mustJSON(v any) []byte { b, _ := json.MarshalIndent(v, "", "  "); return b }
@@ -410,25 +401,13 @@ func (r *Runner) backupSource(ctx context.Context, s *model.Source, base string,
 			break
 		}
 		if !rateLimited && attempt < retries {
-			timer := time.NewTimer(backoff)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return fail(ctx.Err()), false
+			if err := sysutil.Sleep(ctx, backoff); err != nil {
+				return fail(err), false
 			}
 		}
 		backoff *= 2
 	}
 	return fail(lastErr), rateLimited
-}
-
-func isDBKind(k string) bool {
-	switch k {
-	case model.KindPostgres, model.KindPostgresGlobals, model.KindMongo, model.KindMySQL, model.KindMySQLUsers, model.KindRedis:
-		return true
-	}
-	return false
 }
 
 func (r *Runner) attempt(ctx context.Context, s *model.Source, base, rel string) (*model.ArchiveRecord, error) {
@@ -449,14 +428,16 @@ func (r *Runner) attempt(ctx context.Context, s *model.Source, base, rel string)
 	}
 	dur := time.Since(t0)
 	v0 := time.Now()
-	mode, err := r.Repo.VerifyRemote(actx, rel, res.Size, res.SHA256)
-	vd := time.Since(v0)
-	if err != nil {
-		return nil, fmt.Errorf("verification failed: %w", err)
+	var mode string
+	if r.Cfg.VerifyUpload != config.VerifySize { // otherwise verifySizes checks the whole set
+		if mode, err = r.Repo.VerifyRemote(actx, rel, res.Size, res.SHA256); err != nil {
+			return nil, err
+		}
 	}
+	vd := time.Since(v0)
 	r.mu.Lock()
 	r.verDur += vd
-	if isDBKind(s.Kind) || s.Kind == model.KindSQLite {
+	if model.IsDatabase(s.Kind) || s.Kind == model.KindSQLite {
 		r.dbDur += dur
 	} else {
 		r.fileDur += dur
@@ -465,7 +446,48 @@ func (r *Runner) attempt(ctx context.Context, s *model.Source, base, rel string)
 	r.compSum += res.Size
 	r.mu.Unlock()
 	return &model.ArchiveRecord{SourceID: s.ID, Kind: s.Kind, Path: strings.TrimPrefix(rel, base+"/"), Size: res.Size, RawSize: res.RawSize,
-		SHA256: res.SHA256, DurationMS: dur.Milliseconds(), Verified: true, VerifyMode: mode, Warnings: res.Warnings, CompletedAt: time.Now().UTC()}, nil
+		SHA256: res.SHA256, DurationMS: dur.Milliseconds(), Verified: mode != "", VerifyMode: mode, Warnings: res.Warnings, CompletedAt: time.Now().UTC()}, nil
+}
+
+// verifySizes is the verification of a run with verify_upload "size": rclone has compared the
+// checksum of every upload, and one listing now proves that each archive exists in full.
+func (r *Runner) verifySizes(ctx context.Context, setID string, partial bool) {
+	var pending []*model.SourceResult
+	for _, res := range r.results {
+		if res.Archive != nil && !res.Archive.Verified {
+			pending = append(pending, res)
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
+	start := time.Now()
+	sizes, err := r.Repo.ArchiveSizes(ctx, setID, partial)
+	r.verDur += time.Since(start)
+	for _, res := range pending {
+		a := res.Archive
+		size, ok := sizes[repo.SetPathFor(setID, partial)+"/"+a.Path]
+		var problem error
+		switch {
+		case err != nil:
+			problem = fmt.Errorf("%w: %w", repo.ErrVerification, err)
+		case !ok:
+			problem = fmt.Errorf("%w: remote object missing", repo.ErrVerification)
+		case size != a.Size:
+			problem = fmt.Errorf("%w: size mismatch: remote %d, expected %d", repo.ErrVerification, size, a.Size)
+		default:
+			a.Verified, a.VerifyMode = true, "size"
+			continue
+		}
+		res.Archive, res.Error, res.Code = nil, problem.Error(), classify(problem)
+		r.Log.Printf("source %s (%s) FAILED [%s]: %s", a.SourceID, a.Kind, res.Code, res.Error)
+		r.Status.AddError(res.Code)
+		for _, s := range r.Inv.Sources {
+			if s.ID == a.SourceID {
+				s.State, s.Reason = model.StateFailed, res.Code
+			}
+		}
+	}
 }
 
 // applySQLiteExcludes removes successfully backed-up SQLite files (and sidecars) from the
@@ -535,19 +557,20 @@ func preflightErrorCode(name string) string {
 }
 
 func (r *Runner) finalize(ctx context.Context, start time.Time, setID, base string, plan []*model.Source, partial bool) (*Result, error) {
+	interrupted := ctx.Err() != nil
+	ctx = context.WithoutCancel(ctx) // documents are still written so the set is clearly marked incomplete
+	r.verifySizes(ctx, setID, partial)
 	// Dump-covered volumes/binds are only protected if every dump of that container succeeded.
 	for _, s := range r.Inv.Sources {
 		if s.Meta["covered"] == "dump" {
 			for _, d := range r.Inv.Sources {
-				if isDBKind(d.Kind) && d.Container == s.Meta["covered_by"] && d.State == model.StateFailed {
+				if model.IsDatabase(d.Kind) && d.Container == s.Meta["covered_by"] && d.State == model.StateFailed {
 					s.State, s.Reason = model.StateFailed, "native dump of "+d.Container+" failed"
 				}
 			}
 		}
 	}
-	interrupted := ctx.Err() != nil
-	ctx = context.WithoutCancel(ctx) // documents are still written so the set is clearly marked incomplete
-	m := &model.Manifest{SchemaVersion: 1, FormatVersion: 1, GokupperVersion: r.Version, SetID: setID, OS: "linux", Arch: goarch(), CreatedAt: start,
+	m := &model.Manifest{SchemaVersion: 1, FormatVersion: 1, GokupperVersion: r.Version, SetID: setID, OS: "linux", Arch: runtime.GOARCH, CreatedAt: start,
 		Partial: partial, Compression: r.Cfg.Compression, DockerVersion: r.Inv.DockerVersion, RequiredTools: r.requiredTools(plan)}
 	m.Hostname, _ = os.Hostname()
 	if cb, err := json.Marshal(r.Cfg); err == nil {
@@ -592,9 +615,7 @@ func (r *Runner) finalize(ctx context.Context, start time.Time, setID, base stri
 		m.Results = append(m.Results, *res)
 		m.RestoreOrder = append(m.RestoreOrder, s.ID)
 	}
-	for _, n := range r.Inv.Notes {
-		m.Consistency = append(m.Consistency, n)
-	}
+	m.Consistency = append(m.Consistency, r.Inv.Notes...)
 	m.Complete, m.FinishedAt = complete, time.Now().UTC()
 	mb := mustJSON(m)
 	kb := mustJSON(cs)
@@ -610,7 +631,7 @@ func (r *Runner) finalize(ctx context.Context, start time.Time, setID, base stri
 		// Re-read what we wrote before declaring the set complete.
 		for name, want := range map[string][]byte{repo.ManifestName: mb, repo.ChecksumName: kb} {
 			if got, err := r.RC.GetBytes(ctx, base+"/"+name); err != nil || repo.Sum(got) != repo.Sum(want) {
-				commitErr = fmt.Errorf("verification failed: %s mismatch after upload", name)
+				commitErr = fmt.Errorf("%w: %s mismatch after upload", repo.ErrVerification, name)
 			}
 		}
 	}
@@ -618,7 +639,7 @@ func (r *Runner) finalize(ctx context.Context, start time.Time, setID, base stri
 		put(repo.CompleteName, mustJSON(model.Complete{SetID: setID, CompletedAt: time.Now().UTC(), ManifestSHA256: repo.Sum(mb), ChecksumsSHA: repo.Sum(kb), ArchiveCount: archives, TotalSize: total}))
 		if commitErr == nil && !partial {
 			if _, _, err := r.Repo.LoadManifest(ctx, setID); err != nil {
-				commitErr = fmt.Errorf("verification failed: cannot validate completed set: %w", err)
+				commitErr = fmt.Errorf("%w: cannot validate completed set: %w", repo.ErrVerification, err)
 			} else {
 				commitErr = r.RC.PutBytes(ctx, repo.LatestName, mustJSON(model.Latest{SetID: setID, UpdatedAt: time.Now().UTC()}))
 			}
@@ -658,29 +679,5 @@ func (r *Runner) requiredTools(plan []*model.Source) []string {
 			t["docker"] = true
 		}
 	}
-	var l []string
-	for k := range t {
-		l = append(l, k)
-	}
-	sort.Strings(l)
-	return l
-}
-
-func goarch() string {
-	var u syscall.Utsname
-	_ = syscall.Uname(&u)
-	var b []byte
-	for _, c := range u.Machine {
-		if c == 0 {
-			break
-		}
-		b = append(b, byte(c))
-	}
-	switch string(b) {
-	case "x86_64":
-		return "amd64"
-	case "aarch64":
-		return "arm64"
-	}
-	return string(b)
+	return slices.Sorted(maps.Keys(t))
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"gokupper/internal/sysutil"
 )
 
 // Gate holds new archive attempts until the latest remote cooldown expires.
@@ -34,13 +36,9 @@ func (g *Gate) Wait(ctx context.Context) error {
 		if delay <= 0 {
 			return ctx.Err()
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-			// A concurrent Trip may have extended the deadline.
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
+		if err := sysutil.Sleep(ctx, delay); err != nil {
+			return err
 		}
+		// A concurrent Trip may have extended the deadline.
 	}
 }

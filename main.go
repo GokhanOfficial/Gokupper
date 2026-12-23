@@ -122,10 +122,6 @@ func (e *env) close() {
 	}
 }
 
-func setup() (*env, error) {
-	return setupEnvironment(false)
-}
-
 func setupEnvironment(readOnly bool) (*env, error) {
 	home := config.Home()
 	loadConfig := config.Load
@@ -179,7 +175,7 @@ func cmdBackup(ctx context.Context, args []string) error {
 		// A run that finished while this one was starting has updated the file since setup.
 		e.st = status.Load(e.st.Path, version, e.cfg.StatusHistory)
 	}
-	r := &backup.Runner{Cfg: e.cfg, Home: e.home, Version: version, RC: e.rc, Repo: &repo.Repo{RC: e.rc}, D: dockerx.New(),
+	r := &backup.Runner{Cfg: e.cfg, Home: e.home, Version: version, RC: e.rc, Repo: repoOf(e, e.rc), D: dockerx.New(),
 		Log: e.log, Tmp: e.tmp, Status: e.st, Out: os.Stdout}
 	res, err := r.Run(ctx, backup.Options{DryRun: *dry, SourceIDs: srcs, IgnoreJournal: *ignoreJournal})
 	if err != nil {
@@ -313,30 +309,31 @@ func cmdRestore(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	eng := &restore.Engine{Cfg: e.cfg, Home: e.home, Version: version, RC: rc, Repo: &repo.Repo{RC: rc}, D: dockerx.New(), Log: e.log, Tmp: e.tmp, Status: e.st, Out: os.Stdout}
+	eng := &restore.Engine{Cfg: e.cfg, Home: e.home, Version: version, RC: rc, Repo: repoOf(e, rc), D: dockerx.New(), Log: e.log, Tmp: e.tmp, Status: e.st, Out: os.Stdout}
 	return eng.Run(ctx, o)
 }
-func repoOf(e *env) *repo.Repo { return &repo.Repo{RC: e.rc} }
 
-// printSet renders one listed set; partial sets carry an explicit marker so an operator can
-// tell them apart from main sets (they are not in latest.json but are restorable).
-func printSet(id, state, extra, mark string) {
-	fmt.Printf("%s  %-10s %s%s\n", id, state, extra, mark)
+func repoOf(e *env, rc *rclone.Client) *repo.Repo {
+	r := &repo.Repo{RC: rc}
+	if e.tmp != nil {
+		r.TmpDir = e.tmp.Dir
+	} else if dir := filepath.Join(e.home, "tmp"); sysutil.ResolveTmpDir(e.home) == dir {
+		r.TmpDir = dir // read-only commands use it when it exists, but never create it
+	}
+	return r
 }
 
 // describeSet summarizes a listed set: completeness plus archive count and size.
-func describeSet(rp *repo.Repo, ctx context.Context, s repo.SetInfo) (state, extra string) {
-	state = "INCOMPLETE"
-	if !s.Marker || !s.Complete {
-		return state, ""
-	}
-	m, _, err := rp.LoadManifest(ctx, s.ID)
-	if err != nil {
-		return "INVALID", err.Error()
+func describeSet(s repo.SetInfo, l repo.Loaded) (state, extra string) {
+	switch {
+	case !s.Marker || !s.Complete:
+		return "INCOMPLETE", ""
+	case l.Err != nil:
+		return "INVALID", l.Err.Error()
 	}
 	var tot int64
 	n := 0
-	for _, r := range m.Results {
+	for _, r := range l.Manifest.Results {
 		if r.Archive != nil {
 			tot += r.Archive.Size
 			n++
@@ -352,7 +349,7 @@ func cmdList(ctx context.Context, _ []string) error {
 		return err
 	}
 	defer e.close()
-	rp := repoOf(e)
+	rp := repoOf(e, e.rc)
 	sets, err := rp.ListSets(ctx)
 	if err != nil {
 		return err
@@ -361,21 +358,45 @@ func cmdList(ctx context.Context, _ []string) error {
 	if err != nil {
 		return err
 	}
-	latest, _, _, _ := rp.ResolveLatest(ctx)
+	sets = append(sets, partials...)
+	var published []repo.SetInfo
 	for _, s := range sets {
-		state, extra := describeSet(rp, ctx, s)
+		if s.Marker && s.Complete {
+			published = append(published, s)
+		}
+	}
+	// The set a restore would pick: latest.json when that set is valid, else the newest valid one.
+	hint, latest := rp.LatestHint(ctx), ""
+	type description struct{ state, extra string }
+	described := map[string]description{}
+	err = rp.LoadSets(ctx, published, func(s repo.SetInfo, l repo.Loaded) error {
+		state, extra := describeSet(s, l)
+		described[s.ID] = description{state, extra}
+		if l.Err == nil && !l.Manifest.Partial && (latest == "" || latest != hint) {
+			latest = s.ID
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, s := range sets {
+		d, ok := described[s.ID]
+		if !ok {
+			d.state, d.extra = describeSet(s, repo.Loaded{})
+		}
 		mark := ""
-		if s.ID == latest {
+		switch {
+		case s.Partial:
+			mark = " [partial]" // not in latest.json, but restorable
+		case s.ID == latest:
 			mark = " <- latest"
 		}
-		printSet(s.ID, state, extra, mark)
-	}
-	for _, s := range partials {
-		state, extra := describeSet(rp, ctx, s)
-		printSet(s.ID, state, extra, " [partial]")
+		fmt.Printf("%s  %-10s %s%s\n", s.ID, d.state, d.extra, mark)
 	}
 	return nil
 }
+
 func cmdStatus() error {
 	b, err := os.ReadFile(filepath.Join(config.Home(), "status.json"))
 	if err != nil {
@@ -401,14 +422,19 @@ func cmdVerify(ctx context.Context, args []string) error {
 		return err
 	}
 	defer e.close()
-	rp := repoOf(e)
-	id := *set
-	if id == "" {
-		if id, _, _, err = rp.ResolveLatest(ctx); err != nil {
-			return err
-		}
+	rp := repoOf(e, e.rc)
+	var m *model.Manifest
+	var cs *repo.Checksums
+	if *set == "" {
+		m, cs, _, err = rp.ResolveLatest(ctx)
+	} else {
+		m, cs, err = rp.LoadManifest(ctx, *set)
 	}
-	m, cs, err := rp.LoadManifest(ctx, id)
+	if err != nil {
+		return err
+	}
+	id := m.SetID
+	sizes, err := rp.ArchiveSizes(ctx, id, m.Partial)
 	if err != nil {
 		return err
 	}
@@ -417,18 +443,13 @@ func cmdVerify(ctx context.Context, args []string) error {
 		if r.Archive == nil {
 			continue
 		}
-		// Partial sets live under partial/<id>, not sets/<id> (GK-01).
-		p := repo.SetPathFor(id, m.Partial) + "/" + r.Archive.Path
-		var verr error
-		if want, ok := cs.Files[r.Archive.Path]; !ok || want.SHA256 != r.Archive.SHA256 {
-			verr = fmt.Errorf("checksums.json mismatch")
-		} else if *quick {
-			var ent *rclone.Entry
-			if ent, verr = e.rc.Stat(ctx, p); verr == nil && ent.Size != r.Archive.Size {
-				verr = fmt.Errorf("size mismatch")
-			}
-		} else {
-			_, verr = rp.VerifyRemote(ctx, p, r.Archive.Size, r.Archive.SHA256)
+		verr := repo.CheckArchive(m, cs, sizes, r.Archive)
+		if verr == nil && !*quick {
+			// Partial sets live under partial/<id>, not sets/<id> (GK-01).
+			_, verr = rp.VerifyRemote(ctx, repo.SetPathFor(id, m.Partial)+"/"+r.Archive.Path, r.Archive.Size, r.Archive.SHA256)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err() // interrupted: the remaining archives are not damaged
 		}
 		if verr != nil {
 			bad++
@@ -463,7 +484,7 @@ func cmdRetention(ctx context.Context, args []string) error {
 		}
 		defer lock.Release()
 	}
-	plan, err := repoOf(e).ApplyRetention(ctx, e.cfg.Retention, *dry, func(f string, a ...any) { fmt.Printf(f+"\n", a...) })
+	plan, err := repoOf(e, e.rc).ApplyRetention(ctx, e.cfg.Retention, *dry, func(f string, a ...any) { fmt.Printf(f+"\n", a...) })
 	if !*dry {
 		if serr := e.st.SetRetention(err == nil); serr != nil {
 			fmt.Fprintln(os.Stderr, "warning: could not record the retention result in status.json:", serr)
@@ -672,6 +693,7 @@ func cmdUpdate(ctx context.Context, args []string) error {
 	}
 
 	client := update.NewClient()
+	client.UserAgent = "gokupper/" + version
 	client.Token = os.Getenv("GITHUB_TOKEN")
 	if apiBase := os.Getenv("GOKUPPER_UPDATE_API_BASE"); apiBase != "" {
 		u, err := url.Parse(apiBase)
