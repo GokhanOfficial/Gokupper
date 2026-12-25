@@ -264,12 +264,13 @@ func ParseVolumes(b []byte) ([]Volume, error) {
 			return nil, err
 		}
 		res = append(res, Volume{Name: v.Name, Driver: v.Driver, Mountpoint: v.Mountpoint, Labels: v.Labels, Options: v.Options,
-			Anonymous: isAnonName(v.Name), Raw: rr})
+			Anonymous: IsAnonymousName(v.Name), Raw: rr})
 	}
 	return res, nil
 }
 
-func isAnonName(n string) bool {
+// IsAnonymousName reports whether Docker generated the name of a volume.
+func IsAnonymousName(n string) bool {
 	if len(n) != 64 {
 		return false
 	}

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -50,6 +51,8 @@ Commands:
       --latest --set ID --source ID --dry-run --resume --remote R --path P --yes
       --install-deps --files-only --overwrite --rclone-config FILE
       --root DIR (rehearsal: files only, requires --files-only)
+      --allow-incomplete (with --set: accept a set whose backup did not complete)
+      exit code 3: nothing failed, but the set has no archive of some sources
   list                               list backup sets, full sets first, then partial ones
   status                             print status.json
   verify [--latest] [--set ID] [--quick]   verify a set against its checksums
@@ -277,12 +280,16 @@ func cmdRestore(ctx context.Context, args []string) error {
 	fs.BoolVar(&o.FilesOnly, "files-only", false, "skip all Docker phases")
 	fs.StringVar(&o.Root, "root", "/", "extraction root for file archives; requires --files-only")
 	fs.BoolVar(&o.Overwrite, "overwrite", false, "replace existing files (default keeps them)")
+	fs.BoolVar(&o.AllowIncomplete, "allow-incomplete", false, "restore what the incomplete set given with --set does have")
 	remote := fs.String("remote", "", "rclone remote")
 	rpath := fs.String("path", "", "repository path inside the remote")
 	rcfg := fs.String("rclone-config", "", "rclone config file")
 	_ = fs.Parse(args)
 	if *latest && o.SetID != "" {
 		return fmt.Errorf("cannot combine --latest and --set")
+	}
+	if o.AllowIncomplete && o.SetID == "" {
+		return errors.New("--allow-incomplete requires --set ID: an incomplete set is never chosen automatically")
 	}
 	// A dry run only reads, so it must not create state/, logs/ or tmp/ (GK-07).
 	e, err := setupEnvironment(o.DryRun)
@@ -310,7 +317,14 @@ func cmdRestore(ctx context.Context, args []string) error {
 		}
 	}
 	eng := &restore.Engine{Cfg: e.cfg, Home: e.home, Version: version, RC: rc, Repo: repoOf(e, rc), D: dockerx.New(), Log: e.log, Tmp: e.tmp, Status: e.st, Out: os.Stdout}
-	return eng.Run(ctx, o)
+	err = eng.Run(ctx, o)
+	var incomplete *restore.IncompleteError
+	if errors.As(err, &incomplete) {
+		fmt.Fprintln(os.Stderr, "incomplete:", incomplete)
+		e.close()
+		os.Exit(3)
+	}
+	return err
 }
 
 func repoOf(e *env, rc *rclone.Client) *repo.Repo {

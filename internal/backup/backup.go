@@ -618,6 +618,7 @@ func (r *Runner) finalize(ctx context.Context, start time.Time, setID, base stri
 	m.Consistency = append(m.Consistency, r.Inv.Notes...)
 	m.Complete, m.FinishedAt = complete, time.Now().UTC()
 	mb := mustJSON(m)
+	cs.ManifestSHA256 = repo.Sum(mb)
 	kb := mustJSON(cs)
 	commitErr := error(nil)
 	put := func(name string, b []byte) {

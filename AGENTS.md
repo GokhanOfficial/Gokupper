@@ -4,7 +4,7 @@ Single static Linux (`amd64`/`arm64`) backup and disaster-recovery CLI for Docke
 Pure Go stdlib (version and toolchain pinned in `go.mod`) with **zero third-party Go modules** (`CGO_ENABLED=0`, `-trimpath`, `-s -w`); host tools (`rclone`, GNU `tar`, `docker`, `sqlite3`, container DB CLIs via `docker exec`) are invoked, never vendored.
 
 ## Module Map
-- `main.go` — CLI dispatch (`backup`, `discover`, `restore`, `list`, `status`, `verify`, `retention`, `doctor`, `apply-config`, `update`, `version`) and exit codes (`0` ok, `1` fatal, `2` usage, `3` incomplete backup or update available).
+- `main.go` — CLI dispatch (`backup`, `discover`, `restore`, `list`, `status`, `verify`, `retention`, `doctor`, `apply-config`, `update`, `version`) and exit codes (`0` ok, `1` fatal, `2` usage, `3` incomplete backup, restore with sources missing from the set, or update available).
 - `internal/backup` — preflight, concurrent streaming job runner (`r.mu` guards source state), interrupted-run `state/run.json` recovery, reporting.
 - `internal/restore` — phased DR (files → images → volumes → DBs → apps), `safetar.ValidateArchive`, `--root` (files only), multi-distro `--install-deps`.
 - `internal/repo` — remote layout (`sets/`, `partial/`, `.gokupper-set`, two-phase commit, `latest.json` hint), verification, GFS + partial/incomplete retention.
@@ -30,6 +30,9 @@ Pure Go stdlib (version and toolchain pinned in `go.mod`) with **zero third-part
 - **Concurrency & locking:** `backup` and `update` coordinate on `state/gokupper.lock`; `max_concurrent` is clamped to `16`.
 - **Restore containment:** `safetar.ValidateArchive` rejects traversal, absolute paths, devices, FIFOs, setuid, non-dir setgid, and `SCHILY.xattr.security.*` (keep `--xattrs-exclude=security.*` on both tar capture and extract). `restoreSQLite` validates paths and masks modes to `0o0777`. Interrupted extraction/DB/SQLite restore blocks `--resume` until `--overwrite`.
 - **Live targets:** `--root != /` requires `--files-only`. Without `--overwrite`, `checkDatabaseTargets` must pass (`Adapter.Occupied`, errors count as occupied) before the first DB import; new adapters implement `Occupied`.
+- **Volumes and image defaults:** Docker fills an empty volume with image files at `docker create`. `internal/restore/volumes.go` journals the empty volumes (`seeding`) before `compose create` and empties them right after; never extract into a volume without that step, never clear one a container has already run with, and never pre-create a volume that belongs to a recreated compose project.
+- **No silent gaps:** `Engine.finish` prints and records (`state/last-restore.json`) every requested source that is not restored and every differing file that was kept. A failed source ends the restore after its phase. New reasons to skip data must go through `kept`, `failures` or `missing`.
+- **Incomplete sets:** only `restore --set ID --allow-incomplete` uses `Repo.LoadIncomplete`. `LoadManifest`, `LoadSets`, latest resolution and retention must keep rejecting a set without `complete.json`.
 - **Nested mounts:** `internal/discover/mounts.go` turns every filesystem below a source that no other source archives into a `requires_configuration` source; never downgrade it to a note.
 - **`status.json` writes:** go through `status.Tracker` (`state/status.lock`, fresh re-read); `Save` must not write fields owned by `verify`/`restore`.
 - **Self-updater security:** enforce HTTPS + allowlisted redirects, host-scoped `GITHUB_TOKEN`, mandatory `SHA256SUMS`, `<new> version` self-check, and `.prev` rollback. `GOKUPPER_UPDATE_API_BASE` must remain restricted to loopback hosts (`127.0.0.1`, `::1`, `localhost`).

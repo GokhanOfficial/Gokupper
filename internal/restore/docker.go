@@ -24,6 +24,16 @@ import (
 
 var inventoryRules = Rules{Exact: []string{"inventory.json", "containers.json", "volumes.json", "networks.json", "images.json"}}
 
+// loadSetInventory loads the Docker inventory of the selected set.
+func (e *Engine) loadSetInventory(ctx context.Context) error {
+	for _, r := range e.man.Results {
+		if r.Source.Kind == model.KindDockerInventory && r.Archive != nil {
+			return e.loadInventory(ctx, r.Archive)
+		}
+	}
+	return errors.New("the set has none")
+}
+
 func (e *Engine) restoreInventory(ctx context.Context, r model.SourceResult) error {
 	stage := filepath.Join(e.Home, "state", "restored-docker-inventory")
 	if err := e.extractVerified(ctx, r, inventoryRules, stage); err != nil {
@@ -48,7 +58,7 @@ func (e *Engine) loadInventory(ctx context.Context, rec *model.ArchiveRecord) er
 		return err
 	}
 	defer os.RemoveAll(dir)
-	files, err := ExtractEntries(f.Name(), dir, "inventory.json", "containers.json")
+	files, err := ExtractEntries(f.Name(), dir, "inventory.json", "containers.json", "volumes.json")
 	if err != nil {
 		return err
 	}
@@ -67,6 +77,19 @@ func (e *Engine) loadInventory(ctx context.Context, rec *model.ArchiveRecord) er
 	e.conts, err = dockerx.ParseContainers(ctx, b, nil)
 	if err != nil {
 		return fmt.Errorf("parse containers.json: %w", err)
+	}
+	e.vols = map[string]dockerx.Volume{}
+	if p := files["volumes.json"]; p != "" {
+		if b, err = os.ReadFile(p); err != nil {
+			return fmt.Errorf("read volumes.json: %w", err)
+		}
+		vols, err := dockerx.ParseVolumes(b)
+		if err != nil {
+			return fmt.Errorf("parse volumes.json: %w", err)
+		}
+		for _, v := range vols {
+			e.vols[v.Name] = v
+		}
 	}
 	e.inv = &doc
 	return nil
@@ -93,7 +116,8 @@ func (e *Engine) composeCommand(name string) string {
 }
 
 // createDocker recreates compose projects (create, not start) so networks and named volumes get
-// the right names. Standalone volumes are created when their archives are restored.
+// the right names, and leaves the volumes that were empty before without image files. Standalone
+// volumes are created when their archives are restored.
 func (e *Engine) createDocker(ctx context.Context) error {
 	if e.inv == nil || e.opts.SourceID != "" {
 		return nil
@@ -121,6 +145,16 @@ func (e *Engine) createDocker(ctx context.Context) error {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	if len(names) == 0 {
+		return nil
+	}
+	recreated := map[string]bool{}
+	for _, n := range names {
+		recreated[n] = true
+	}
+	if err := e.prepareVolumes(ctx, recreated); err != nil {
+		return err
+	}
 	var failures []error
 	for _, n := range names {
 		p := projects[n]
@@ -136,6 +170,10 @@ func (e *Engine) createDocker(ctx context.Context) error {
 			failures = append(failures, fmt.Errorf("compose project %s could not be created: %w", n, err))
 			e.manual = append(e.manual, fmt.Sprintf("compose project %s: run `docker compose -p %s --project-directory %s create` after fixing the error above", n, n, p.dir))
 		}
+	}
+	// Also after a failure or Ctrl+C: nobody could tell image files from user data later.
+	if err := e.clearImageDefaults(context.WithoutCancel(ctx)); err != nil {
+		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
 }

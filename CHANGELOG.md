@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `restore --set ID --allow-incomplete` restores what an incomplete set does have.
+  One source that failed no longer makes the other archives of a set unreachable.
+  The manifest, checksums and archives are still verified, and such a set is never
+  chosen automatically.
+- Every restore prints its plan and ends with the sources that were not restored and
+  the existing files that were kept although they differ from the backup. The same
+  report is written to `state/last-restore.json`.
+- `checksums.json` records the SHA-256 of the manifest, so the manifest of an
+  incomplete set can be verified. Older versions ignore the field.
+
+### Changed
+
+- **`restore` exits 3** when nothing failed but the set has no archive of some
+  sources, for example a volume on NFS. It used to exit 0 without a word.
+  `last_restore_result` is `incomplete` in that case.
+- A failed source now ends the restore after its phase, as documented. Volumes and
+  SQLite databases used to be restored even after the files phase had failed.
+
+### Fixed
+
+- **Image defaults replaced backed-up files in Docker volumes.** Docker copies the
+  files of an image into an empty volume when the container is created, and the
+  restore then kept them as existing files, SQLite databases included, and reported
+  success. If you restored volumes with an earlier version, compare their content
+  with the backup.
+- The data of an anonymous volume was restored to a volume that no container used.
+- The data of a local volume with the options `type=none,o=bind` was written below
+  its mount point, where the container could not see it.
+- External volumes are created before `compose create`, which fails without them, and
+  volumes that Compose does not create keep their labels and options.
+- An empty volume gets the owner and mode of its directory from the backup.
+
 ## [1.2.0] - 2026-12-23
 
 Safer restores, and much shorter runs on cloud remotes. Existing sets stay valid

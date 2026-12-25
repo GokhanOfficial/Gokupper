@@ -51,7 +51,7 @@ type General struct {
 	RetentionOK           *bool          `json:"retention_ok"`         // last retention run; null until one happened
 	LastVerifyAt          *time.Time     `json:"last_verify_at"`       // last successful full `verify`
 	LastRestoreAt         *time.Time     `json:"last_restore_at"`      // last finished restore, whatever its result
-	LastRestoreResult     *string        `json:"last_restore_result"`  // success | failed
+	LastRestoreResult     *string        `json:"last_restore_result"`  // success | incomplete | failed
 	LastRestoreTestAt     *time.Time     `json:"last_restore_test_at"` // last successful restore --root of a whole set
 	ErrorCount            int            `json:"error_count"`
 	RetryCount            int            `json:"retry_count"`
@@ -298,13 +298,23 @@ func (t *Tracker) FinishBackup(in RunInput) error {
 // SetRestore records a finished restore. rehearsal marks the files of a whole set restored
 // under --root.
 func (t *Tracker) SetRestore(now time.Time, ok, rehearsal bool) error {
+	res := "failed"
+	if ok {
+		res = "success"
+	}
+	return t.setRestore(now, res, ok && rehearsal)
+}
+
+// SetRestoreIncomplete records a restore without errors that could not bring back everything,
+// because the set has no archive of some sources.
+func (t *Tracker) SetRestoreIncomplete(now time.Time, rehearsal bool) error {
+	return t.setRestore(now, "incomplete", rehearsal)
+}
+
+func (t *Tracker) setRestore(now time.Time, result string, tested bool) error {
 	return t.update(func(g *General) {
-		res := "failed"
-		if ok {
-			res = "success"
-		}
-		g.LastRestoreAt, g.LastRestoreResult = &now, &res
-		if ok && rehearsal {
+		g.LastRestoreAt, g.LastRestoreResult = &now, &result
+		if tested {
 			g.LastRestoreTestAt = &now
 		}
 	})

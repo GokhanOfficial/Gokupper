@@ -1,7 +1,9 @@
 package restore
 
 import (
+	"archive/tar"
 	"bufio"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -39,9 +41,11 @@ type Options struct {
 	SourceID    string
 	Yes         bool
 	InstallDeps bool
-	FilesOnly   bool   // skip all Docker phases
-	Overwrite   bool   // replace existing files (default: existing files are kept)
-	Root        string // extraction root for file archives (default "/"); anything else requires FilesOnly
+	FilesOnly   bool // skip all Docker phases
+	Overwrite   bool // replace existing files (default: existing files are kept)
+	// AllowIncomplete accepts the set named by SetID although its backup did not complete.
+	AllowIncomplete bool
+	Root            string // extraction root for file archives (default "/"); anything else requires FilesOnly
 }
 
 type Engine struct {
@@ -66,6 +70,13 @@ type Engine struct {
 	warnings   []string
 	inv        *invDoc
 	conts      []dockerx.Container
+	vols       map[string]dockerx.Volume // as recorded by the backup, by name
+	failures   map[string]string         // source ID -> error
+	kept       map[string]keptFiles      // source ID -> existing files that differ from the backup
+	// seeding holds the archived volumes that were empty before compose created containers for
+	// them. seedingAdopted says that the entries come from the journal of an interrupted restore.
+	seeding        map[string]bool
+	seedingAdopted bool
 	// initialized lists database containers whose first-start script has finished.
 	initialized map[string]bool
 }
@@ -80,6 +91,9 @@ type restoreState struct {
 	Target     string   `json:"target"`
 	Done       []string `json:"done"`
 	Extracting []string `json:"extracting,omitempty"`
+	// Seeding lists volumes that held nothing before Docker could copy image files into them.
+	Seeding []string             `json:"seeding,omitempty"`
+	Kept    map[string]keptFiles `json:"kept,omitempty"`
 }
 
 // pf writes progress to the console and to the log file. Both destinations are
@@ -138,6 +152,7 @@ func (e *Engine) loadProgress() error {
 	if st.SetID != e.man.SetID || !e.journalTargetMatches(st) {
 		return errors.New(errProgressTarget)
 	}
+	e.adoptSeeding(st)
 	// An interrupted extraction is only recoverable when the operator explicitly
 	// allowed replacing existing files; without --overwrite the journal still
 	// demands a fresh retry at a clean destination.
@@ -156,6 +171,9 @@ func (e *Engine) loadProgress() error {
 		// carried over as already restored.
 		if !pending[id] {
 			e.done[id] = true
+			if k, ok := st.Kept[id]; ok {
+				e.kept[id] = k
+			}
 		}
 	}
 	e.pf("resuming: %d sources already restored\n", len(e.done))
@@ -211,11 +229,21 @@ func (e *Engine) checkFreshProgress() error {
 	if err != nil || st == nil {
 		return err
 	}
+	e.adoptSeeding(st)
 	return e.adoptInterruptedExtractions(st)
 }
 
+// adoptSeeding takes over what a killed restore knew about volumes that Docker may have filled
+// with image files. It describes this host, so it holds for a retry with other options too.
+func (e *Engine) adoptSeeding(st *restoreState) {
+	for _, name := range st.Seeding {
+		e.seeding[name] = true
+		e.seedingAdopted = true
+	}
+}
+
 func (e *Engine) saveProgress() error {
-	st := restoreState{SetID: e.man.SetID, Target: e.restoreTarget()}
+	st := restoreState{SetID: e.man.SetID, Target: e.restoreTarget(), Seeding: slices.Sorted(maps.Keys(e.seeding)), Kept: e.kept}
 	for k := range e.done {
 		st.Done = append(st.Done, k)
 	}
@@ -237,6 +265,9 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 	e.done = map[string]bool{}
 	e.extracting = map[string]bool{}
 	e.initialized = map[string]bool{}
+	e.failures = map[string]string{}
+	e.kept = map[string]keptFiles{}
+	e.seeding, e.seedingAdopted = map[string]bool{}, false
 	if e.opts.Root == "" {
 		e.opts.Root = "/"
 	}
@@ -254,7 +285,7 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 	// 3. choose the set
 	var warn string
 	if opts.SetID != "" {
-		m, cs, err := e.Repo.LoadManifest(ctx, opts.SetID)
+		m, cs, err := e.loadNamedSet(ctx, opts)
 		if err != nil {
 			return err
 		}
@@ -278,7 +309,11 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 	// 5. sizes pre-check (cheap); checksums are verified while downloading each archive
 	srcs := e.selected()
 	if len(srcs) == 0 {
-		return errors.New("no archived sources selected")
+		return e.nothingSelected()
+	}
+	if !e.man.Complete {
+		missing, _ := e.missing()
+		e.pf("WARNING: this set is INCOMPLETE: its backup did not finish successfully, and %d of the requested source(s) are missing\n", len(missing))
 	}
 	if err := e.preflight(ctx, srcs); err != nil {
 		return err
@@ -289,13 +324,12 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 				return err
 			}
 		}
-		e.plan(srcs)
+		e.plan("RESTORE PLAN (dry run, nothing changed)", srcs)
 		return nil
 	}
-	if !opts.Yes {
-		if !e.confirm(srcs) {
-			return errors.New("aborted: not confirmed (use --yes for unattended restore)")
-		}
+	e.plan("RESTORE PLAN", srcs)
+	if !opts.Yes && !e.confirm() {
+		return errors.New("aborted: not confirmed (use --yes for unattended restore)")
 	}
 	lock, err := sysutil.AcquireLock(filepath.Join(e.Home, "state", "gokupper.lock"))
 	if err != nil {
@@ -334,30 +368,33 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 			failed = append(failed, phase+": "+err.Error())
 		}
 	}
-	interrupted := false
+	// A failure lets the current phase finish, because its sources do not depend on each other,
+	// but no later phase starts: those build on the earlier ones.
 	do := func(phase string, rs []model.SourceResult, fn func(context.Context, model.SourceResult) error) {
+		if len(failed) > 0 {
+			return
+		}
 		for _, r := range rs {
 			if ctx.Err() != nil {
-				if !interrupted {
-					interrupted = true
-					err := errors.New("the remaining sources were not restored; repeat the command with --resume to continue")
-					if len(e.extracting) > 0 {
-						err = interruptedExtraction(slices.Sorted(maps.Keys(e.extracting)))
-					}
-					fail("interrupted", err)
+				err := errors.New("the remaining sources were not restored; repeat the command with --resume to continue")
+				if len(e.extracting) > 0 {
+					err = interruptedExtraction(slices.Sorted(maps.Keys(e.extracting)))
 				}
+				fail("interrupted", err)
 				return
 			}
-			if e.done[r.Source.ID] {
-				e.pf("  skip (already restored): %s\n", r.Source.ID)
-				continue
-			}
-			e.pf("[%s] %s %s\n", phase, r.Source.Kind, r.Source.ID)
-			if err := fn(ctx, r); err != nil {
-				fail(r.Source.ID, err)
-				continue
-			}
 			id := r.Source.ID
+			if e.done[id] {
+				e.pf("  skip (already restored): %s\n", id)
+				continue
+			}
+			e.pf("[%s] %s %s\n", phase, r.Source.Kind, id)
+			delete(e.kept, id)
+			if err := fn(ctx, r); err != nil {
+				e.failures[id] = err.Error()
+				fail(id, err)
+				continue
+			}
 			wasExtracting := e.extracting[id]
 			delete(e.extracting, id)
 			e.done[id] = true
@@ -366,15 +403,24 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 				if wasExtracting {
 					e.extracting[id] = true
 				}
+				e.failures[id] = err.Error()
 				fail(id, err)
 			}
+		}
+	}
+	step := func(phase string, fn func() error) {
+		if len(failed) == 0 {
+			fail(phase, fn())
 		}
 	}
 	inventory := byKind(model.KindDockerInventory)
 	if opts.SourceID != "" {
 		do("docker-inventory", inventory, e.restoreInventory)
 	} else if len(inventory) > 0 {
-		fail("docker inventory", e.loadInventory(ctx, inventory[0].Archive))
+		step("docker inventory", func() error { return e.loadSetInventory(ctx) })
+		if len(failed) == 0 {
+			e.done[inventory[0].Source.ID] = true
+		}
 	}
 	// 9. files
 	do("files", byKind(model.KindProject, model.KindBind, model.KindFiles), e.restoreRooted)
@@ -383,9 +429,7 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 		// 11. images
 		do("images", byKind(model.KindImage), e.restoreImage)
 		// 10. networks / volumes / containers
-		if len(failed) == 0 {
-			fail("docker create", e.createDocker(ctx))
-		}
+		step("docker create", func() error { return e.createDocker(ctx) })
 		// 15. volumes then sqlite, before any application starts
 		do("volumes", byKind(model.KindVolume), e.restoreVolume)
 	}
@@ -393,50 +437,53 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 	if !opts.FilesOnly {
 		redis := byKind(model.KindRedis)
 		databases := byKind(model.KindPostgresGlobals, model.KindMySQLUsers, model.KindPostgres, model.KindMongo, model.KindMySQL)
-		if len(failed) == 0 {
-			fail("redis targets", e.checkDatabaseTargets(ctx, redis))
-		}
-		if len(failed) == 0 {
-			do("redis before start", redis, e.restoreDB)
-		}
-		if len(failed) == 0 {
-			fail("start databases", e.startDatabases(ctx, append(redis, databases...)))
-		}
+		step("redis targets", func() error { return e.checkDatabaseTargets(ctx, redis) })
+		do("redis before start", redis, e.restoreDB)
+		step("start databases", func() error { return e.startDatabases(ctx, append(redis, databases...)) })
 		// Every target is checked before the first import, so a refusal never leaves the
 		// server half restored.
-		if len(failed) == 0 {
-			fail("database targets", e.checkDatabaseTargets(ctx, databases))
-		}
-		if len(failed) == 0 {
-			do("database", databases, e.restoreDB)
-		}
-		if len(failed) == 0 {
-			fail("start applications", e.startApps(ctx, append(redis, databases...)))
-		} else {
+		step("database targets", func() error { return e.checkDatabaseTargets(ctx, databases) })
+		do("database", databases, e.restoreDB)
+		if len(failed) > 0 {
 			e.pf("Application startup skipped because an earlier restore step failed\n")
 		}
+		step("start applications", func() error { return e.startApps(ctx, append(redis, databases...)) })
 	}
 	do("gokupper-config", byKind(model.KindConfig), e.restoreConfig)
-	for _, m := range e.manual {
-		e.pf("MANUAL ACTION: %s\n", m)
+	return e.finish(start, srcs, failed)
+}
+
+// loadNamedSet loads the set given with --set. An incomplete one needs the operator's consent.
+func (e *Engine) loadNamedSet(ctx context.Context, opts Options) (*model.Manifest, *repo.Checksums, error) {
+	if opts.AllowIncomplete {
+		return e.Repo.LoadIncomplete(ctx, opts.SetID)
 	}
-	for _, w := range e.warnings {
-		e.pf("WARNING: %s\n", w)
+	m, cs, err := e.Repo.LoadManifest(ctx, opts.SetID)
+	if !errors.Is(err, repo.ErrIncomplete) {
+		return m, cs, err
 	}
-	if e.Status != nil {
-		rehearsal := e.opts.Root != "/" && e.opts.SourceID == "" && !e.man.Partial
-		if err := e.Status.SetRestore(time.Now().UTC(), len(failed) == 0, rehearsal); err != nil {
-			e.pf("WARNING: could not record the result in status.json: %v\n", err)
+	newest := "there is no complete set"
+	if latest, _, _, lerr := e.Repo.ResolveLatest(ctx); lerr == nil {
+		newest = "the newest complete set is " + latest.SetID
+	}
+	return nil, nil, fmt.Errorf("%w; %s; add --allow-incomplete to restore the archives this set does have", err, newest)
+}
+
+// nothingSelected explains why there is nothing to restore.
+func (e *Engine) nothingSelected() error {
+	if e.opts.SourceID == "" {
+		return errors.New("no archived sources selected")
+	}
+	for _, r := range e.man.Results {
+		if r.Source.ID != e.opts.SourceID {
+			continue
 		}
+		if r.Archive != nil {
+			return fmt.Errorf("source %s (%s) is not restored with --files-only", r.Source.ID, r.Source.Kind)
+		}
+		return fmt.Errorf("set %s has no archive of source %s (%s)", e.man.SetID, r.Source.ID, cmp.Or(r.Source.Reason, r.Error, r.Source.State))
 	}
-	e.pf("restore finished in %s, %d failure(s)\n", time.Since(start).Round(time.Second), len(failed))
-	if len(failed) > 0 {
-		return fmt.Errorf("restore incomplete: %s", strings.Join(failed, "; "))
-	}
-	if err := os.Remove(e.statePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("clear restore progress: %w", err)
-	}
-	return nil
+	return fmt.Errorf("set %s has no source %s", e.man.SetID, e.opts.SourceID)
 }
 
 // archiveCount is the number of archives this set actually stores: sources
@@ -455,21 +502,21 @@ func (e *Engine) archiveCount() int {
 }
 
 func (e *Engine) selected() []model.SourceResult {
-	var out []model.SourceResult
-	for _, id := range e.man.RestoreOrder {
-		for _, r := range e.man.Results {
-			if r.Source.ID != id || r.Archive == nil {
-				continue
-			}
-			if e.opts.SourceID != "" && r.Source.ID != e.opts.SourceID {
-				continue
-			}
-			if e.opts.FilesOnly && (usesDocker(r.Source.Kind) || (r.Source.Kind == model.KindDockerInventory && e.opts.SourceID == "")) {
-				continue
-			}
-			out = append(out, r)
-		}
+	rank := map[string]int{}
+	for i, id := range e.man.RestoreOrder {
+		rank[id] = i
 	}
+	var out []model.SourceResult
+	for _, r := range e.man.Results {
+		if r.Archive == nil || !e.requested(r.Source) {
+			continue
+		}
+		if _, ok := rank[r.Source.ID]; !ok {
+			rank[r.Source.ID] = len(e.man.RestoreOrder) // unknown to the order: last, never dropped
+		}
+		out = append(out, r)
+	}
+	slices.SortStableFunc(out, func(a, b model.SourceResult) int { return cmp.Compare(rank[a.Source.ID], rank[b.Source.ID]) })
 	return out
 }
 
@@ -617,19 +664,18 @@ func tmpBytes(r model.SourceResult) uint64 {
 	return uint64(n)
 }
 
-func (e *Engine) confirm(srcs []model.SourceResult) bool {
+func (e *Engine) confirm() bool {
 	st, err := os.Stdin.Stat()
 	if err != nil || st.Mode()&os.ModeCharDevice == 0 {
 		return false
 	}
-	e.plan(srcs)
 	fmt.Fprint(e.Out, "\nThis will overwrite files/containers/databases. Type 'yes' to continue: ")
 	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	return strings.TrimSpace(line) == "yes"
 }
 
-func (e *Engine) plan(srcs []model.SourceResult) {
-	e.pf("RESTORE PLAN (dry run, nothing changed)\n")
+func (e *Engine) plan(title string, srcs []model.SourceResult) {
+	e.pf("%s\n", title)
 	var total int64
 	for _, r := range srcs {
 		total += r.Archive.Size
@@ -653,14 +699,9 @@ func (e *Engine) plan(srcs []model.SourceResult) {
 	for _, w := range e.warnings {
 		e.pf("WARNING: %s\n", w)
 	}
-	var unsupported []string
-	for _, r := range e.man.Results {
-		if r.Archive == nil && (r.Source.State == model.StateUnsupported || r.Source.State == model.StateFailed || r.Source.State == model.StateRequiresConfig) {
-			unsupported = append(unsupported, r.Source.Kind+":"+r.Source.Name+" ("+r.Source.State+")")
-		}
-	}
-	for _, u := range unsupported {
-		e.pf("NOT RESTORABLE (not backed up): %s\n", u)
+	missing, _ := e.missing()
+	for _, g := range missing {
+		e.pf("NOT RESTORABLE (not backed up): %s\n", g)
 	}
 }
 
@@ -831,17 +872,31 @@ func (e *Engine) extractVerified(ctx context.Context, r model.SourceResult, rule
 		return err
 	}
 	defer f.Remove()
-	if _, err := ValidateArchive(f.Name(), rules); err != nil {
+	return e.extractKeeping(ctx, r, f.Name(), rules, dest, e.opts.Overwrite)
+}
+
+// extractKeeping validates and unpacks an archive. Unless overwrite is set, files that already
+// exist on this host are never replaced, and those that differ from the backup are recorded.
+func (e *Engine) extractKeeping(ctx context.Context, r model.SourceResult, archive string, rules Rules, dest string, overwrite bool) error {
+	var kept keptFiles
+	visit := func(name string, h *tar.Header, content io.Reader) {
+		if !overwrite && keptMember(dest, name, h, content) {
+			kept.add(filepath.Join(dest, name))
+		}
+	}
+	if _, err := scanArchive(archive, rules, visit); err != nil {
 		return fmt.Errorf("archive rejected: %w", err)
 	}
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return err
 	}
-	if e.opts.Overwrite {
-		return e.tarExtract(ctx, r.Source.ID, f.Name(), dest)
+	if kept.Count > 0 {
+		e.kept[r.Source.ID] = kept
 	}
-	// Safe default: never replace files that already exist on this host.
-	return e.tarExtract(ctx, r.Source.ID, f.Name(), dest, "--skip-old-files")
+	if overwrite {
+		return e.tarExtract(ctx, r.Source.ID, archive, dest)
+	}
+	return e.tarExtract(ctx, r.Source.ID, archive, dest, "--skip-old-files")
 }
 
 func (e *Engine) restoreSystemConfig(ctx context.Context, r model.SourceResult) error {
@@ -857,10 +912,7 @@ func (e *Engine) restoreSystemConfig(ctx context.Context, r model.SourceResult) 
 			return err
 		}
 		defer f.Remove()
-		if _, err := ValidateArchive(f.Name(), rules); err != nil {
-			return err
-		}
-		return e.tarExtract(ctx, r.Source.ID, f.Name(), e.opts.Root, "--skip-old-files")
+		return e.extractKeeping(ctx, r, f.Name(), rules, e.opts.Root, false)
 	}
 	e.manual = append(e.manual, "system configuration was extracted to "+stage+"; review and copy what you need (or set restore.apply_system_config=true). machine-id, SSH host keys and NIC configs are never restored automatically")
 	return e.extractVerified(ctx, r, rules, stage)
@@ -888,53 +940,58 @@ func (e *Engine) restoreImage(ctx context.Context, r model.SourceResult) error {
 }
 
 func (e *Engine) restoreVolume(ctx context.Context, r model.SourceResult) error {
-	mp, err := e.volumeMountpoint(ctx, r.Source.Volume)
+	dir, err := e.volumeForRestore(ctx, r.Source)
+	if err != nil {
+		return err
+	}
+	empty, err := isEmptyDir(dir)
 	if err != nil {
 		return err
 	}
 	// Mixing the files of a cold database copy with those of an existing server corrupts both,
 	// so "keep existing files" is not a safe default here.
-	if db := r.Source.ColdDatabase(); db != "" && !e.opts.Overwrite {
-		ents, err := os.ReadDir(mp)
-		if err != nil {
-			return err
-		}
-		if len(ents) > 0 {
-			return fmt.Errorf("volume %s already contains files and holds the raw data of database container %s: %s", r.Source.Volume, db, needsOverwrite)
-		}
+	if db := r.Source.ColdDatabase(); db != "" && !empty && !e.opts.Overwrite {
+		return fmt.Errorf("volume %s already contains files and holds the raw data of database container %s: %s", r.Source.Volume, db, needsOverwrite)
 	}
-	return e.extractVerified(ctx, r, Rules{Any: true}, mp)
+	f, err := e.fetch(ctx, r.Archive)
+	if err != nil {
+		return err
+	}
+	defer f.Remove()
+	// An empty volume has nothing to keep except its own directory, whose owner and mode
+	// belong to the backup too. The download took a while, so look again.
+	if empty, err = isEmptyDir(dir); err != nil {
+		return err
+	}
+	return e.extractKeeping(ctx, r, f.Name(), Rules{Any: true}, dir, empty || e.opts.Overwrite)
 }
 
-func (e *Engine) volumeMountpoint(ctx context.Context, name string) (string, error) {
-	out, err := e.D.Run(ctx, "volume", "inspect", "-f", "{{.Mountpoint}}", name)
+// sqliteInVolume locates a database below the directory of its volume. The archive decides where
+// that is, so the recorded path is validated as carefully as a tar member.
+func sqliteInVolume(dir, relpath string) (string, error) {
+	rel, err := cleanMember(strings.TrimPrefix(relpath, "/"))
 	if err != nil {
-		if _, err2 := e.D.Run(ctx, "volume", "create", name); err2 != nil {
-			return "", err2
-		}
-		out, err = e.D.Run(ctx, "volume", "inspect", "-f", "{{.Mountpoint}}", name)
-		if err != nil {
-			return "", err
-		}
+		return "", fmt.Errorf("unsafe path in volume: %w", err)
 	}
-	return strings.TrimSpace(string(out)), nil
+	dest := filepath.Join(dir, rel)
+	if dest == filepath.Clean(dir) {
+		return "", fmt.Errorf("unsafe path in volume: %q", relpath)
+	}
+	return dest, relInside(dir, dest)
 }
 
 func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error {
 	var dest string
-	if r.Source.Meta["volume_relpath"] != "" && r.Source.Volume != "" && !e.opts.FilesOnly {
-		mp, err := e.volumeMountpoint(ctx, r.Source.Volume)
+	if inVolume(r.Source) && !e.opts.FilesOnly {
+		// Validated before Docker is asked for anything.
+		if _, err := sqliteInVolume("/volume", r.Source.Meta["volume_relpath"]); err != nil {
+			return fmt.Errorf("sqlite source %s: %w", r.Source.ID, err)
+		}
+		dir, err := e.volumeForRestore(ctx, r.Source)
 		if err != nil {
 			return err
 		}
-		// The archive decides where inside the volume the database lands, so the
-		// recorded relative path is validated as carefully as a tar member.
-		rel, err := cleanMember(strings.TrimPrefix(r.Source.Meta["volume_relpath"], "/"))
-		if err != nil {
-			return fmt.Errorf("sqlite source %s: unsafe path in volume %s: %w", r.Source.ID, r.Source.Volume, err)
-		}
-		dest = filepath.Join(mp, rel)
-		if err := relInside(mp, dest); err != nil {
+		if dest, err = sqliteInVolume(dir, r.Source.Meta["volume_relpath"]); err != nil {
 			return fmt.Errorf("sqlite source %s: %w", r.Source.ID, err)
 		}
 	} else {
@@ -974,6 +1031,9 @@ func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error 
 	if !e.opts.Overwrite {
 		if _, err := os.Lstat(dest); err == nil {
 			e.pf("  skip (destination exists): %s\n", dest)
+			if !sameFile(dest, files["database.sqlite"]) {
+				e.kept[r.Source.ID] = keptFiles{Count: 1, Examples: []string{dest}}
+			}
 			return nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -1038,6 +1098,7 @@ func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error 
 	} else if err := os.Link(tmp.Name(), dest); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			e.pf("  skip (destination exists): %s\n", dest)
+			e.kept[r.Source.ID] = keptFiles{Count: 1, Examples: []string{dest}}
 			return nil
 		}
 		return err
