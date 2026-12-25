@@ -373,18 +373,18 @@ func TestRestoreSelectedConfigAndSQLite(t *testing.T) {
 			t.Fatalf("seed database: %v %s", err, out)
 		}
 		args := []string{"restore", "--source", ids["sqlite"], "--files-only", "--yes", "--root", root}
-		check := func(want string, args []string) {
+		check := func(want string, code int, args []string) {
 			t.Helper()
-			if out, err := w.run(args...); err != nil {
-				t.Fatal(out)
+			if out, err := w.run(args...); exitCode(err) != code {
+				t.Fatalf("exit %d, want %d\n%s", exitCode(err), code, out)
 			}
 			out, err := exec.Command("sqlite3", dest, "select group_concat(a) from t").CombinedOutput()
 			if err != nil || strings.TrimSpace(string(out)) != want {
 				t.Fatalf("sqlite rows: got %q, want %q (%v)", out, want, err)
 			}
 		}
-		check("99", args)
-		check("1,2,3", append(args, "--overwrite"))
+		check("99", 3, args) // the requested database is not on this host
+		check("1,2,3", 0, append(args, "--overwrite"))
 	})
 }
 
@@ -401,7 +401,7 @@ func TestRestoreApplicationStartupRecognizesFailures(t *testing.T) {
 printf '%%s\n' "$*" >> "$GOKUPPER_TEST_DOCKER_LOG"
 case "$1:$2" in
   version:*) echo 29.0 ;;
-  ps:*) echo 'compose-id standalone-id' ;;
+  ps:*) case "$*" in *ID*=*Names*) echo 'compose-id=app standalone-id=standalone' ;; *Names*) printf 'app\nstandalone\n' ;; *) echo 'compose-id standalone-id' ;; esac ;;
   inspect:compose-id)
     echo '[{"Id":"compose-id","Name":"/app","State":{"Running":true},"Config":{"Image":"test-app","Labels":{"com.docker.compose.project":"restore-test","com.docker.compose.project.working_dir":"%s","com.docker.compose.service":"app"}}},{"Id":"standalone-id","Name":"/standalone","State":{"Running":true},"Config":{"Image":"test-standalone"}}]'
     ;;
@@ -614,7 +614,7 @@ func TestRestoreProtectsLiveDatabases(t *testing.T) {
 printf '%s\n' "$*" >> "$GOKUPPER_TEST_DOCKER_LOG"
 case "$1:$2" in
 version:*) echo 29.0 ;;
-ps:*) echo 'app-pg-id app-mongo-id' ;;
+ps:*) case "$*" in *ID*=*Names*) echo 'app-pg-id=app-pg app-mongo-id=app-mongo' ;; *Names*) printf 'app-pg\napp-mongo\n' ;; *) echo 'app-pg-id app-mongo-id' ;; esac ;;
 inspect:app-pg-id) echo '[`+pg+`,`+mongo+`]' ;;
 inspect:app-pg) echo '[`+pg+`]' ;;
 inspect:app-mongo) echo '[`+mongo+`]' ;;

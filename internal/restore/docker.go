@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,6 +24,16 @@ import (
 )
 
 var inventoryRules = Rules{Exact: []string{"inventory.json", "containers.json", "volumes.json", "networks.json", "images.json"}}
+
+// loadSetInventory loads the Docker inventory of the selected set.
+func (e *Engine) loadSetInventory(ctx context.Context) error {
+	for _, r := range e.man.Results {
+		if r.Source.Kind == model.KindDockerInventory && r.Archive != nil {
+			return e.loadInventory(ctx, r.Archive)
+		}
+	}
+	return errors.New("the set has none")
+}
 
 func (e *Engine) restoreInventory(ctx context.Context, r model.SourceResult) error {
 	stage := filepath.Join(e.Home, "state", "restored-docker-inventory")
@@ -48,7 +59,7 @@ func (e *Engine) loadInventory(ctx context.Context, rec *model.ArchiveRecord) er
 		return err
 	}
 	defer os.RemoveAll(dir)
-	files, err := ExtractEntries(f.Name(), dir, "inventory.json", "containers.json")
+	files, err := ExtractEntries(f.Name(), dir, "inventory.json", "containers.json", "volumes.json")
 	if err != nil {
 		return err
 	}
@@ -67,6 +78,19 @@ func (e *Engine) loadInventory(ctx context.Context, rec *model.ArchiveRecord) er
 	e.conts, err = dockerx.ParseContainers(ctx, b, nil)
 	if err != nil {
 		return fmt.Errorf("parse containers.json: %w", err)
+	}
+	e.vols = map[string]dockerx.Volume{}
+	if p := files["volumes.json"]; p != "" {
+		if b, err = os.ReadFile(p); err != nil {
+			return fmt.Errorf("read volumes.json: %w", err)
+		}
+		vols, err := dockerx.ParseVolumes(b)
+		if err != nil {
+			return fmt.Errorf("parse volumes.json: %w", err)
+		}
+		for _, v := range vols {
+			e.vols[v.Name] = v
+		}
 	}
 	e.inv = &doc
 	return nil
@@ -93,7 +117,7 @@ func (e *Engine) composeCommand(name string) string {
 }
 
 // createDocker recreates compose projects (create, not start) so networks and named volumes get
-// the right names. Standalone volumes are created when their archives are restored.
+// the right names. The volumes with an archive exist and are filled already, except anonymous ones.
 func (e *Engine) createDocker(ctx context.Context) error {
 	if e.inv == nil || e.opts.SourceID != "" {
 		return nil
@@ -121,6 +145,21 @@ func (e *Engine) createDocker(ctx context.Context) error {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	if len(names) == 0 {
+		return nil
+	}
+	recreated := map[string]bool{}
+	for _, n := range names {
+		recreated[n] = true
+	}
+	if err := e.createExternalVolumes(ctx, recreated); err != nil {
+		return err
+	}
+	before, err := e.observeVolumes(ctx)
+	if err != nil {
+		return err
+	}
+	after := context.WithoutCancel(ctx) // Ctrl+C must not hide what compose has created
 	var failures []error
 	for _, n := range names {
 		p := projects[n]
@@ -130,12 +169,22 @@ func (e *Engine) createDocker(ctx context.Context) error {
 		for _, f := range p.files {
 			args = append(args, "-f="+f)
 		}
-		args = append(args, "create", "--no-recreate")
 		e.pf("[docker] compose create %s\n", n)
-		if _, err := e.D.Run(ctx, args...); err != nil {
+		// Without a terminal, compose never recreates a volume that differs from its file.
+		_, err := e.D.Run(ctx, append(slices.Clone(args), "create", "--no-recreate")...)
+		// Also after a failure: later nobody can tell image files from user data.
+		if rerr := e.recordNewVolumes(after, before); rerr != nil {
+			failures = append(failures, rerr)
+		}
+		if err != nil {
 			failures = append(failures, fmt.Errorf("compose project %s could not be created: %w", n, err))
 			e.manual = append(e.manual, fmt.Sprintf("compose project %s: run `docker compose -p %s --project-directory %s create` after fixing the error above", n, n, p.dir))
+			continue
 		}
+		e.reportComposeDifferences(ctx, n, args, before)
+	}
+	if err := e.checkVolumes(after, before); err != nil {
+		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
 }
@@ -248,6 +297,53 @@ func (e *Engine) readyInstance(ctx context.Context, r model.SourceResult) (*dbs.
 			return nil, ctx.Err()
 		}
 	}
+}
+
+// checkImportedDatabases looks at the dumps that an earlier run has imported. A database that is gone
+// is imported again. One without content proves nothing and is reported. Accounts are never applied
+// again: that would undo every password that was changed since.
+func (e *Engine) checkImportedDatabases(ctx context.Context, rs []model.SourceResult) error {
+	env := &dbs.Env{D: e.D, Cfg: e.Cfg}
+	lost := map[string]bool{}
+	for _, r := range rs {
+		s := r.Source
+		if !e.done[s.ID] || isAccounts(s) {
+			continue
+		}
+		in, err := e.readyInstance(ctx, r)
+		if err != nil {
+			return err
+		}
+		var found string
+		exists := slices.ContainsFunc(in.DBs, func(db dbs.DBInfo) bool { return db.Name == s.DBName })
+		if s.Kind == model.KindRedis && in.C.Running {
+			exists = true
+			found, err = dbs.RedisKeyspace(ctx, env, in)
+		} else if exists || s.Kind == model.KindRedis {
+			found, err = dbs.AdapterFor(in.Kind).Occupied(ctx, env, in, dbs.DBInfo{Name: s.DBName})
+			exists = exists || found != "" || err != nil
+		}
+		switch {
+		case !exists:
+			e.pf("  the restored database %s/%s is gone; restoring it again\n", s.Container, s.DBName)
+			delete(e.done, s.ID)
+			lost[s.Container] = true
+		case err != nil:
+			e.unverified[s.ID] = "not verified: it was imported by an earlier run, but its content cannot be checked: " + err.Error()
+		case found == "":
+			e.unverified[s.ID] = "not verified: it was imported by an earlier run, but it is empty now"
+		}
+	}
+	for _, r := range rs {
+		if s := r.Source; lost[s.Container] && isAccounts(s) && e.done[s.ID] {
+			e.manualOnce(fmt.Sprintf("the accounts of database container %s were restored by an earlier run and are not applied again, because that would undo password changes; if they are missing, run `gokupper restore --set %s --source %s --overwrite`", s.Container, e.man.SetID, s.ID))
+		}
+	}
+	return nil
+}
+
+func isAccounts(s model.Source) bool {
+	return s.Kind == model.KindPostgresGlobals || s.Kind == model.KindMySQLUsers
 }
 
 const needsOverwrite = "inspect it, then pass --overwrite to replace its data (existing files are replaced too)"
@@ -379,7 +475,7 @@ func (e *Engine) startApps(ctx context.Context, databases []model.SourceResult) 
 	}
 	var want []string
 	for _, c := range e.conts {
-		if c.Running && c.ComposeProject != "" && !dbNames[c.Name] {
+		if c.Running && c.ComposeProject != "" && !dbNames[c.Name] && !e.absent[c.Name] {
 			want = append(want, c.Name)
 		}
 	}
@@ -456,8 +552,14 @@ func (e *Engine) restoreConfig(ctx context.Context, r model.SourceResult) error 
 		return errors.New("config.json missing from config archive")
 	}
 	if members > 1 {
-		stage := filepath.Join(e.Home, "state", "restored-systemd")
-		if err := os.MkdirAll(stage, 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(e.Home, "state"), 0o700); err != nil {
+			return err
+		}
+		stage, err := unusedName(filepath.Join(e.Home, "state", "restored-systemd"))
+		if err != nil {
+			return err
+		}
+		if err := os.Mkdir(stage, 0o700); err != nil {
 			return err
 		}
 		if err := e.tarExtract(ctx, r.Source.ID, f.Name(), stage, "--exclude=config.json"); err != nil {
@@ -469,22 +571,38 @@ func (e *Engine) restoreConfig(ctx context.Context, r model.SourceResult) error 
 	if err != nil {
 		return err
 	}
-	dst := filepath.Join(e.Home, "config.json")
-	_, err = os.Lstat(dst)
-	switch {
-	case err == nil:
-		dst += ".restored"
-	case !errors.Is(err, os.ErrNotExist):
+	active := filepath.Join(e.Home, "config.json")
+	dst := active
+	if _, err := os.Lstat(active); err == nil {
+		if dst, err = unusedName(active + ".restored"); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := sysutil.WriteFileAtomic(dst, data, 0o600); err != nil {
 		return err
 	}
 	e.pf("restored config: %s\n", dst)
-	if strings.HasSuffix(dst, ".restored") {
+	if dst != active {
 		e.manual = append(e.manual, "a config.json already exists; the backed-up one was written to "+dst)
 	}
 	return nil
+}
+
+// unusedName returns path, or path.2, path.3, ... when files of an earlier recovery are there.
+func unusedName(path string) (string, error) {
+	for n := 2; ; n++ {
+		name := path
+		if n > 2 {
+			name = fmt.Sprintf("%s.%d", path, n-1)
+		}
+		if _, err := os.Lstat(name); errors.Is(err, os.ErrNotExist) {
+			return name, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
 }
 
 // ---- repository discovery without local config ----

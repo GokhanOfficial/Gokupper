@@ -1455,3 +1455,115 @@ func TestPreflightRefusesDumpLargerThanFreeSpace(t *testing.T) {
 		t.Fatalf("preflight = %v", err)
 	}
 }
+
+// ---- second review: tar errors, recovery files ----
+
+func TestFailedTarKeepsTheExtractionMark(t *testing.T) {
+	f := newFixture(t)
+	f.withTmp()
+	dest := filepath.Join(f.dir, "dest")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.writeScript("tar", "#!/bin/sh\necho half > '"+dest+"/a'\necho 'tar: b: Cannot open: Permission denied' >&2\necho 'tar: Exiting with failure status due to previous errors' >&2\nexit 2\n")
+	t.Setenv("PATH", f.bin+":"+os.Getenv("PATH"))
+	if err := f.e.tarExtract(context.Background(), "src", "unused", dest); err == nil {
+		t.Fatal("tar failed")
+	}
+	if !f.e.extracting["src"] || !slices.Contains(f.journal().Extracting, "src") {
+		t.Error("tar had written a file, but the source is no longer marked as half extracted")
+	}
+}
+
+func TestConfigRecoveryKeepsEarlierRecoveries(t *testing.T) {
+	f := newFixture(t)
+	f.withTmp()
+	if err := os.WriteFile(filepath.Join(f.home, "config.json"), []byte("active"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	read := func(name string) string {
+		b, _ := os.ReadFile(filepath.Join(f.home, name))
+		return string(b)
+	}
+	for _, v := range []string{"first", "second", "third"} {
+		r := model.SourceResult{Source: model.Source{ID: "cfg", Kind: model.KindConfig},
+			Archive: f.archive("recovery/cfg.tar.gz", tarGz(t, gzEntry{"config.json", []byte(v)}, gzEntry{"systemd/gokupper.timer", []byte(v)}))}
+		if err := f.e.restoreConfig(context.Background(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]string{
+		"config.json": "active", "config.json.restored": "first", "config.json.restored.2": "second", "config.json.restored.3": "third",
+		"state/restored-systemd/systemd/gokupper.timer": "first", "state/restored-systemd.3/systemd/gokupper.timer": "third",
+	} {
+		if got := read(name); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// --resume must not trust the journal about databases that somebody dropped. Accounts are another
+// matter: applying them once more would bring back passwords that were changed since.
+func TestResumeChecksImportedDatabases(t *testing.T) {
+	for _, tc := range []struct {
+		name, db, objects    string
+		forgets, notVerified bool
+	}{{"still there", "app", "7", false, false}, {"dropped", "gone", "7", true, false}, {"empty", "app", "0", false, true}, {"check fails", "app", "", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, rs := pgFixture(t)
+			t.Setenv("FAKE_PG_OBJECTS", tc.objects)
+			rs[1].Source.DBName = tc.db
+			f.e.man.Results = rs
+			f.e.unverified = map[string]string{}
+			f.e.done["globals"], f.e.done["app"] = true, true
+			if err := f.e.checkImportedDatabases(context.Background(), rs); err != nil {
+				t.Fatal(err)
+			}
+			if f.e.done["app"] == tc.forgets || (f.e.unverified["app"] != "") != tc.notVerified {
+				t.Errorf("done = %v, unverified = %v", f.e.done, f.e.unverified)
+			}
+			if !f.e.done["globals"] {
+				t.Error("the accounts would be applied again")
+			}
+			if manual := strings.Join(f.e.manual, "\n"); strings.Contains(manual, "--source globals") != tc.forgets {
+				t.Errorf("manual actions = %q", manual)
+			}
+		})
+	}
+}
+
+func TestResumeDoesNotTrustAnEmptyRedis(t *testing.T) {
+	for keyspace, notVerified := range map[string]bool{"": true, "db3:keys=2,expires=0": false} {
+		f := newFixture(t)
+		f.withTmp()
+		f.e.unverified = map[string]string{}
+		f.redisInspect()
+		b, err := os.ReadFile(os.Getenv("FAKE_DOCKER_INSPECT"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc []map[string]any
+		if err := json.Unmarshal(b, &doc); err != nil {
+			t.Fatal(err)
+		}
+		doc[0]["State"] = map[string]any{"Running": true}
+		os.WriteFile(os.Getenv("FAKE_DOCKER_INSPECT"), mustJSON(t, doc), 0o600)
+		f.writeScript("docker", `#!/bin/sh
+case "$*" in
+inspect*) cat "$FAKE_DOCKER_INSPECT" ;;
+*"command -v"*) ;;
+*PING*) echo PONG ;;
+*keyspace*) printf '# Keyspace\n`+keyspace+`\n' ;;
+*) echo ;;
+esac
+`)
+		r := f.redisResult()
+		f.e.done[r.Source.ID] = true
+		if err := f.e.checkImportedDatabases(context.Background(), []model.SourceResult{r}); err != nil {
+			t.Fatal(err)
+		}
+		if !f.e.done[r.Source.ID] || (f.e.unverified[r.Source.ID] != "") != notVerified {
+			t.Errorf("%q: done = %v, unverified = %v", keyspace, f.e.done, f.e.unverified)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -315,6 +316,20 @@ func (r redisAdapter) Occupied(ctx context.Context, e *Env, in *Instance, _ DBIn
 		return "", err
 	}
 	return strings.Join(lines(out), ", "), nil
+}
+
+// RedisKeyspace describes the data of a running server, or returns "" when it has none.
+func RedisKeyspace(ctx context.Context, e *Env, in *Instance) (string, error) {
+	r := redisAdapter{}
+	if err := r.Probe(ctx, e, in); err != nil && in.State != "cache_only" {
+		return "", err
+	}
+	out, err := r.run(ctx, e, in, "INFO", "keyspace")
+	if err != nil {
+		return "", err
+	}
+	keys := slices.DeleteFunc(lines([]byte(out)), func(l string) bool { return !strings.Contains(l, ":keys=") })
+	return strings.Join(keys, ", "), nil
 }
 
 // runWithVolumes runs a script in a throwaway container that mounts the volumes of the stopped

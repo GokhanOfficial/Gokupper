@@ -103,6 +103,15 @@ store a copy in a password manager.
   volume) and masks the restored mode to `0o0777` (owner/group/other permission
   bits only). A crafted `meta.json` or manifest entry can neither write outside
   the target nor set special mode bits.
+- A container controls the content of its volume. A symlink in there is never followed
+  out of the volume: SQLite databases are written through `os.Root`, and the archive
+  of a volume is refused when a symlink is in the way of one of its directories.
+- A restore never deletes files from a volume. `--overwrite` replaces files and, for
+  a SQLite database, removes its old `-wal`, `-shm` and `-journal` files. It refuses
+  to do that while a running container uses the volume.
+- An archive is extracted with `--skip-old-files` unless `--overwrite` is given. A hard
+  link to a file that was kept is left out, because it would give the existing content
+  a second name.
 - Restored archives otherwise keep the ownership and modes recorded in the
   archive, never those of the restoring process.
 

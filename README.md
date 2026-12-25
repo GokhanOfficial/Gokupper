@@ -204,16 +204,28 @@ the corresponding literal name or exact path to your existing `exclude` config.
 gokupper restore [--latest] [--set ID] [--source ID] [--dry-run] [--resume]
                  [--remote R] [--path P] [--rclone-config FILE]
                  [--yes] [--install-deps] [--files-only] [--overwrite]
-                 [--root DIR]
+                 [--root DIR] [--allow-incomplete]
 ```
 
 Disaster recovery from the newest valid complete set by default.
 
 - `--set ID` restores a specific set (full or partial) instead of `latest`.
+- `--allow-incomplete` lets `--set ID` name a set whose backup did not complete,
+  because a source failed or the run was cut short after some archives. Such a
+  set is never chosen automatically. Without the flag it is refused, and the error
+  names the newest complete set. The flag only excuses the gap: the manifest,
+  the checksums, the size and SHA-256 of every archive are still verified, and a
+  set whose commit documents are damaged stays refused. A set without a manifest
+  (a backup that was killed) cannot be restored.
 - `--source ID` restores only one source (files only for that source).
 - `--dry-run` shows the phase plan and what would be written without creating
   local `state/`, `logs/`, or `tmp/` directories.
-- `--resume` continues an interrupted restore, skipping sources already done.
+- `--resume` continues an interrupted restore. Images and imported databases are not
+  repeated, unless a database is gone. Finished accounts are never applied again, because
+  that would undo later password changes; the report names the command for it. A database
+  that exists but is empty is listed as `NOT RESTORED` with `not verified`. Files, volumes and SQLite databases that were
+  already done are downloaded and compared once more: missing files are added, files
+  that were changed since stay and are listed as `KEPT`, also with `--overwrite`.
   If an extraction, SQLite replacement, or database import was interrupted
   mid-flight, `--resume` refuses to proceed silently until you inspect and pass
   `--overwrite`.
@@ -233,6 +245,63 @@ Disaster recovery from the newest valid complete set by default.
   `--files-only`, because containers, volumes and databases belong to the Docker
   daemon and cannot be redirected to a directory. See
   [Rehearsing a restore](#rehearsing-a-restore).
+
+Every restore, also with `--yes` or `--resume`, prints its plan first and ends with
+what did not reach the host:
+
+- `NOT RESTORED`: a source without an archive in this set (its backup failed, or it
+  could not be backed up, for example a volume on NFS), one that failed or was not
+  attempted in this run, a hard link to a file that was kept, an imported database that
+  `--resume` cannot confirm, or a container that ran at backup time and that Compose did
+  not bring back, with the reason.
+- `KEPT`: existing files or SQLite databases that differ from the backup and were not
+  replaced. Identical files are not listed. A SQLite database with a `-wal` or
+  `-journal` file that holds transactions counts as different.
+
+The same information goes to `<home>/state/last-restore.json` (mode `0600`, because
+it names sources and paths), together with failures and manual actions.
+
+Exit codes for `restore`:
+
+| Code | Meaning |
+| ---- | ------- |
+| 0 | Everything that was asked for is restored. `KEPT` files of projects, bind mounts and system configuration are listed, but are not an error |
+| 3 | Nothing failed, but requested data is not on this host: `NOT RESTORED` sources, or `KEPT` data in volumes and SQLite databases |
+| 1 | Something failed or was refused; continue with `--resume` after fixing it |
+
+Sources that the backup configuration excludes, or that `--source` and `--files-only`
+leave out, are only counted and do not change the exit code.
+
+**Volumes.** Docker copies the files an image has at the path of an empty volume into
+that volume as soon as the container is created. Gokupper therefore creates and fills
+named volumes, with the labels and options they had, before Compose creates the
+containers. A volume that did not exist or was empty ends up with exactly the content
+of the backup. A volume that already held files keeps them (`KEPT`) unless
+`--overwrite` is given. A restore never deletes files from a volume; only
+`--overwrite` replaces files, and with a SQLite database also its `-wal`, `-shm` and
+`-journal` files. No SQLite database is written while a running container uses its
+volume, or if it changed since the restore looked at it. Two volumes of the backup that
+would end up in one volume or directory of this host stop the restore.
+
+- An anonymous volume exists only once its container does. Its image files are replaced
+  by the backed-up versions only if this restore, or the interrupted one it continues,
+  made the volume and no container with it was ever started. Otherwise they are `KEPT`.
+  Files that only the image has stay and are listed as `NOT IN THE BACKUP`. The same
+  applies to a volume that is empty in the backup.
+- Before anything starts, the mounts of every container are compared with the backup:
+  volume, subpath, the source of bind mounts with data in the backup, and new mounts below
+  them. If a container would not see the restored data, for example because the compose file
+  now names another volume, the restore stops and names the container, the path and both
+  volumes or directories. A new mount that covers no restored file is only a warning.
+- If nothing takes the place of an anonymous volume, because Compose does not bring the
+  container back or the image no longer declares the volume, its data is restored under
+  the old name and listed as `MANUAL ACTION`.
+- If the compose file on the host configures a volume differently than the backup, the
+  volume is restored as it was backed up, a directory named only in that file is not
+  touched, and a warning tells you where the data is. Correct the compose file before
+  the next `docker compose up`: Compose then offers to delete and recreate the volume.
+- A symlink inside a volume is never followed. If one is in the way of a directory from
+  the backup, the restore stops and names it. `--overwrite` replaces a broken one.
 
 ### `list`, `status`, `verify`
 
@@ -572,8 +641,15 @@ config and the crypt password, and nothing else.
    ```
 
    Phases run in a fixed order: files and system config, Docker images, volumes,
-   databases, then application start. A failed phase stops the run and names the
-   source; services are not declared healthy until their health check passes.
+   containers, databases, then application start. When a source fails, the other sources of the
+   same phase are still restored, but no later phase starts, so nothing is built on
+   incomplete data. The end of the output names every source that is missing. Fix the
+   cause and continue with `--resume`. Services are not declared healthy until their
+   health check passes.
+
+   If only an incomplete set has the data you need, name it:
+   `gokupper restore --set ID --allow-incomplete`. Read the `NOT RESTORED` lines
+   before you let users back in: applications start without that data.
 
 6. **If the restore is interrupted**, re-run with `--resume` to continue where
    it stopped. If an archive extraction, SQLite replacement, or database import
@@ -649,8 +725,8 @@ Full detail in [SECURITY.md](SECURITY.md). The short version:
 - `general`: version, `last_result` (`success` / `incomplete` / `failed` /
   `running`), timestamps, `last_success_age_seconds`, duration, error code
   counts. `last_verify_at` is the last successful full `verify`;
-  `last_restore_at` and `last_restore_result` (`success` / `failed`) describe the
-  last restore; `last_restore_test_at` is the last successful rehearsal.
+  `last_restore_at` and `last_restore_result` (`success` / `incomplete` / `failed`,
+  matching exit codes 0, 3 and 1) describe the last restore; `last_restore_test_at` is the last successful rehearsal.
 - `general.retention_ok`: `false` when old sets could not be deleted, together
   with the error code `RETENTION_FAILED`. The backup itself stays valid and still
   exits 0, so alert on this field before the remote fills up.
@@ -686,8 +762,10 @@ static file per architecture. Dependencies are the host tools listed in
 Tests exist at three levels: unit tests per package, end-to-end tests that run a
 real backup/restore round trip against a local fake remote, and opt-in Docker
 tests (`GOKUPPER_DOCKER_TESTS=1`) that back up, destroy and restore real
-PostgreSQL, MariaDB, MongoDB and Redis servers. CI runs all of them, and a release
-is only published when they pass.
+PostgreSQL, MariaDB, MongoDB and Redis servers, Docker volumes and a custom image.
+The volume tests read the files of their volumes, so run `make test-docker` as root
+or on a rootless daemon. CI runs all of them, and a release is only published when
+they pass.
 
 ## License
 

@@ -66,7 +66,11 @@ func (r Rules) allows(c string) bool {
 // PAX security.* xattrs (file capabilities/MAC labels), members outside the
 // expected location, hardlinks pointing outside, and any member written
 // *through* a symlink created earlier in the archive.
-func ValidateArchive(file string, rules Rules) (int, error) {
+func ValidateArchive(file string, rules Rules) (int, error) { return scanArchive(file, rules, nil) }
+
+// scanArchive is ValidateArchive that also shows every accepted member to visit, with its cleaned
+// name. The archive is not known to be valid as a whole until scanArchive returns.
+func scanArchive(file string, rules Rules, visit func(name string, h *tar.Header, content io.Reader)) (int, error) {
 	f, err := os.Open(file)
 	if err != nil {
 		return 0, err
@@ -126,6 +130,9 @@ func ValidateArchive(file string, rules Rules) (int, error) {
 			}
 		default:
 			return n, fmt.Errorf("member %q has forbidden type %q (device/special)", h.Name, string(h.Typeflag))
+		}
+		if visit != nil {
+			visit(c, h, tr)
 		}
 		if _, err := io.Copy(io.Discard, tr); err != nil { // forces full read: detects truncation
 			return n, fmt.Errorf("corrupt tar data: %w", err)

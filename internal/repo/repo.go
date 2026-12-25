@@ -39,6 +39,9 @@ const (
 // ErrVerification marks remote data that is missing or differs from what was uploaded.
 var ErrVerification = errors.New("verification failed")
 
+// ErrIncomplete marks a set without complete.json: its backup failed in part or never finished.
+var ErrIncomplete = errors.New("incomplete backup set")
+
 // Repo is the remote repository handle.
 type Repo struct {
 	RC *rclone.Client
@@ -95,6 +98,9 @@ type Marker struct {
 // Checksums is checksums.json.
 type Checksums struct {
 	Files map[string]FileSum `json:"files"`
+	// ManifestSHA256 proves the manifest of a set that has no complete.json. Older sets
+	// do not record it.
+	ManifestSHA256 string `json:"manifest_sha256,omitempty"`
 }
 type FileSum struct {
 	SHA256 string `json:"sha256"`
@@ -314,7 +320,25 @@ func commitDocuments(base string) []string {
 }
 
 // LoadManifest validates the ownership marker and commit documents of a set, full or partial.
+// A set without complete.json fails with ErrIncomplete.
 func (r *Repo) LoadManifest(ctx context.Context, id string) (*model.Manifest, *Checksums, error) {
+	return r.loadManifest(ctx, id, loadSet)
+}
+
+// LoadIncomplete is LoadManifest for a set the operator named and accepted as incomplete. Only the
+// absence of complete.json is tolerated: a set that has one must be valid, and without it the
+// manifest and checksums.json must agree with each other in full.
+func (r *Repo) LoadIncomplete(ctx context.Context, id string) (*model.Manifest, *Checksums, error) {
+	return r.loadManifest(ctx, id, func(doc document, id, base string) Loaded {
+		l := loadSet(doc, id, base)
+		if errors.Is(l.Err, ErrIncomplete) {
+			l = loadUncommitted(doc, id, base)
+		}
+		return l
+	})
+}
+
+func (r *Repo) loadManifest(ctx context.Context, id string, load func(doc document, id, base string) Loaded) (*model.Manifest, *Checksums, error) {
 	if _, ok := ParseSetID(id); !ok {
 		return nil, nil, fmt.Errorf("invalid backup set ID %q", id)
 	}
@@ -326,7 +350,7 @@ func (r *Repo) LoadManifest(ctx context.Context, id string) (*model.Manifest, *C
 		if _, err := doc(full + "/" + MarkerName); errors.Is(err, rclone.ErrNotFound) {
 			base = partial
 		}
-		l = loadSet(doc, id, base)
+		l = load(doc, id, base)
 		return l.Err
 	})
 	return l.Manifest, l.Checksums, err
@@ -357,6 +381,9 @@ func loadSet(doc document, id, base string) Loaded {
 		return Loaded{Err: err}
 	}
 	cb, err := doc(base + "/" + CompleteName)
+	if errors.Is(err, rclone.ErrNotFound) {
+		return fail("%w: complete marker: %w", ErrIncomplete, err)
+	}
 	if err != nil {
 		return fail("complete marker: %w", err)
 	}
@@ -389,6 +416,57 @@ func loadSet(doc document, id, base string) Loaded {
 	if !m.Complete || m.SetID != id {
 		return fail("manifest not marked complete")
 	}
+	return Loaded{Manifest: &m, Checksums: &cs}
+}
+
+// loadUncommitted validates a set that has no complete.json, and therefore no digest of its
+// commit documents outside of checksums.json. The caller has checked the ownership marker.
+func loadUncommitted(doc document, id, base string) Loaded {
+	fail := func(format string, a ...any) Loaded {
+		return Loaded{Err: fmt.Errorf("set %s: "+format, append([]any{id}, a...)...)}
+	}
+	mb, err := doc(base + "/" + ManifestName)
+	if errors.Is(err, rclone.ErrNotFound) {
+		return fail("the backup stopped before it wrote a manifest, so its archives cannot be restored: %w", err)
+	}
+	if err != nil {
+		return fail("manifest: %w", err)
+	}
+	kb, err := doc(base + "/" + ChecksumName)
+	if err != nil {
+		return fail("checksums: %w", err)
+	}
+	var m model.Manifest
+	if err := json.Unmarshal(mb, &m); err != nil {
+		return fail("manifest: %w", err)
+	}
+	var cs Checksums
+	if err := json.Unmarshal(kb, &cs); err != nil {
+		return fail("checksums: %w", err)
+	}
+	if cs.ManifestSHA256 != "" && cs.ManifestSHA256 != Sum(mb) {
+		return fail("manifest checksum mismatch")
+	}
+	if m.SetID != id || SetPathFor(id, m.Partial) != base {
+		return fail("manifest belongs to a different set")
+	}
+	archives := map[string]bool{}
+	for _, res := range m.Results {
+		a := res.Archive
+		if a == nil {
+			continue
+		}
+		if sum, ok := cs.Files[a.Path]; !ok || sum.Size != a.Size || sum.SHA256 != a.SHA256 {
+			return fail("checksums.json disagrees with manifest for %s", a.Path)
+		}
+		archives[a.Path] = true
+	}
+	if len(archives) != len(cs.Files) {
+		return fail("checksums.json lists %d archives, the manifest %d", len(cs.Files), len(archives))
+	}
+	// The backup writes "complete" into the manifest before it commits the set. Without
+	// complete.json that never happened.
+	m.Complete = false
 	return Loaded{Manifest: &m, Checksums: &cs}
 }
 
