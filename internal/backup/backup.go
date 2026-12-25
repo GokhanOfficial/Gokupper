@@ -52,6 +52,8 @@ type Runner struct {
 	Status  *status.Tracker
 	Out     io.Writer
 	Inv     *discover.Inventory
+	// ImageDigest replaces the question to the registry of an image, see discover.Builder.
+	ImageDigest func(ctx context.Context, name string) (string, error)
 
 	mu        sync.Mutex
 	gate      rclone.Gate
@@ -150,7 +152,7 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 			diagnose("preflight warning: %s: %s", c.Name, c.Detail)
 		}
 	}
-	b := &discover.Builder{Cfg: r.Cfg, D: r.D, Probe: true, Log: diagnose, Logger: r.Log}
+	b := &discover.Builder{Cfg: r.Cfg, D: r.D, Probe: true, Log: diagnose, Logger: r.Log, ImageDigest: r.ImageDigest}
 	inv, err := b.Build(ctx)
 	if err != nil {
 		if !opts.DryRun {
@@ -505,7 +507,16 @@ func (r *Runner) applySQLiteExcludes(plan []*model.Source) {
 		if parent == nil {
 			continue
 		}
-		parent.Excludes = append(parent.Excludes, s.Path, s.Path+"-wal", s.Path+"-shm", s.Path+"-journal")
+		// Other archives can contain the file too: the directory of a bind volume in a project.
+		// A restore would put their raw copy in place first and then keep it.
+		for _, p := range r.Inv.Sources {
+			switch p.Kind {
+			case model.KindProject, model.KindBind, model.KindVolume:
+				if p == parent || strings.HasPrefix(s.Path, strings.TrimSuffix(p.Path, "/")+"/") {
+					p.Excludes = append(p.Excludes, s.Path, s.Path+"-wal", s.Path+"-shm", s.Path+"-journal")
+				}
+			}
+		}
 		parent.Note("SQLite file " + filepath.Base(s.Path) + " stored separately (consistent online backup)")
 	}
 }

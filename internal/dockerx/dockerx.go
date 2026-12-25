@@ -6,11 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"gokupper/internal/sysutil"
 )
@@ -71,6 +74,8 @@ type ImageInfo struct {
 	ID          string
 	Tags        []string
 	RepoDigests []string
+	PulledFrom  []string // repositories Docker remembers pulling it from (Docker 29 and later)
+	Size        int64
 	Raw         json.RawMessage `json:"-"`
 }
 
@@ -101,12 +106,71 @@ func (d *Docker) Available(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(b)), err
 }
 
-func (d *Docker) ids(ctx context.Context, args ...string) ([]string, error) {
-	b, err := d.out(ctx, args...)
-	if err != nil {
-		return nil, err
+// Vanished is an object that was removed while it was being looked at.
+type Vanished struct{ ID, Name string }
+
+// inspectAll inspects everything that a listing returns, as "ID=name" or only as names. On a busy
+// host objects come and go between the two commands, and one unknown ID fails `docker inspect` for
+// all of them. The proof is a second listing, not the error text: when it no longer has an ID, the
+// inspection is repeated with the new listing, which also contains whatever replaced the removed
+// object. When everything is still there after a second attempt, the error stands.
+func (d *Docker) inspectAll(ctx context.Context, list, inspect []string) (out []byte, vanished []Vanished, err error) {
+	const attempts = 10
+	names := func() (ids []string, byID map[string]string, err error) {
+		b, err := d.out(ctx, list...)
+		byID = map[string]string{}
+		for _, f := range strings.Fields(string(b)) {
+			id, name, ok := strings.Cut(f, "=")
+			if !ok {
+				name = id
+			}
+			ids = append(ids, id)
+			byID[id] = name
+		}
+		return ids, byID, err
 	}
-	return strings.Fields(string(b)), nil
+	seen := map[string]string{}
+	unexplained := false // an inspection failed although everything was still listed
+	ids, byID, err := names()
+	if err != nil {
+		return nil, nil, err
+	}
+	for attempt := 1; len(ids) > 0; attempt++ {
+		maps.Copy(seen, byID)
+		if out, err = d.out(ctx, append(slices.Clone(inspect), ids...)...); err == nil {
+			break
+		}
+		before := byID
+		var lerr error
+		if ids, byID, lerr = names(); lerr != nil {
+			return nil, nil, lerr
+		}
+		gone := false
+		for id := range before {
+			_, still := byID[id]
+			gone = gone || !still
+		}
+		if attempt == attempts || (!gone && unexplained) {
+			return nil, nil, err
+		}
+		if !gone { // an object that is just being removed can still be listed
+			unexplained = true
+			if serr := sysutil.Sleep(ctx, 500*time.Millisecond); serr != nil {
+				return nil, nil, err
+			}
+		}
+		out = nil
+	}
+	present := map[string]bool{}
+	for _, name := range byID {
+		present[name] = true
+	}
+	for _, id := range slices.Sorted(maps.Keys(seen)) {
+		if _, still := byID[id]; !still && !present[seen[id]] { // same name: it was only recreated
+			vanished = append(vanished, Vanished{ID: id, Name: seen[id]})
+		}
+	}
+	return out, vanished, nil
 }
 
 type rawInspect struct {
@@ -138,25 +202,20 @@ type rawInspect struct {
 	}
 }
 
-// Containers returns all containers (running and stopped) with full inspect data.
-func (d *Docker) Containers(ctx context.Context, withDiff bool) ([]Container, error) {
-	ids, err := d.ids(ctx, "ps", "-aq", "--no-trunc")
-	if err != nil {
-		return nil, err
+// Containers returns all containers (running and stopped) with full inspect data, and those that
+// were removed meanwhile.
+func (d *Docker) Containers(ctx context.Context, withDiff bool) ([]Container, []Vanished, error) {
+	b, vanished, err := d.inspectAll(ctx, []string{"ps", "-a", "--no-trunc", "--format", "{{.ID}}={{.Names}}"}, []string{"inspect"})
+	if err != nil || len(b) == 0 {
+		return nil, vanished, err
 	}
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	b, err := d.out(ctx, append([]string{"inspect"}, ids...)...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseContainers(ctx, b, func(id string) int {
+	cs, err := ParseContainers(ctx, b, func(id string) int {
 		if !withDiff {
 			return -1
 		}
 		return d.diffCount(ctx, id)
 	})
+	return cs, vanished, err
 }
 
 func (d *Docker) diffCount(ctx context.Context, id string) int {
@@ -236,17 +295,14 @@ func ParseContainers(ctx context.Context, b []byte, diff func(string) int) ([]Co
 	return res, nil
 }
 
-// Volumes lists all volumes with inspect data.
-func (d *Docker) Volumes(ctx context.Context) ([]Volume, error) {
-	names, err := d.ids(ctx, "volume", "ls", "-q")
-	if err != nil || len(names) == 0 {
-		return nil, err
+// Volumes lists all volumes with inspect data, and those that were removed meanwhile.
+func (d *Docker) Volumes(ctx context.Context) ([]Volume, []Vanished, error) {
+	b, vanished, err := d.inspectAll(ctx, []string{"volume", "ls", "-q"}, []string{"volume", "inspect"})
+	if err != nil || len(b) == 0 {
+		return nil, vanished, err
 	}
-	b, err := d.out(ctx, append([]string{"volume", "inspect"}, names...)...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseVolumes(b)
+	vs, err := ParseVolumes(b)
+	return vs, vanished, err
 }
 
 func ParseVolumes(b []byte) ([]Volume, error) {
@@ -281,28 +337,25 @@ func isAnonName(n string) bool {
 	return true
 }
 
-func (d *Docker) Networks(ctx context.Context) ([]Network, error) {
-	ids, err := d.ids(ctx, "network", "ls", "-q", "--no-trunc")
-	if err != nil || len(ids) == 0 {
-		return nil, err
-	}
-	b, err := d.out(ctx, append([]string{"network", "inspect"}, ids...)...)
-	if err != nil {
-		return nil, err
+// Networks lists all networks with inspect data, and those that were removed meanwhile.
+func (d *Docker) Networks(ctx context.Context) ([]Network, []Vanished, error) {
+	b, vanished, err := d.inspectAll(ctx, []string{"network", "ls", "--no-trunc", "--format", "{{.ID}}={{.Name}}"}, []string{"network", "inspect"})
+	if err != nil || len(b) == 0 {
+		return nil, vanished, err
 	}
 	var raws []json.RawMessage
 	if err := json.Unmarshal(b, &raws); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var res []Network
 	for _, rr := range raws {
 		var n struct{ Name, Driver string }
 		if err := json.Unmarshal(rr, &n); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		res = append(res, Network{Name: n.Name, Driver: n.Driver, Raw: rr})
 	}
-	return res, nil
+	return res, vanished, nil
 }
 
 // Images inspects the given image IDs. IDs the daemon reports as non-existent (e.g. the image of a
@@ -348,11 +401,17 @@ func (d *Docker) inspectImages(ctx context.Context, ids []string) ([]ImageInfo, 
 			ID          string `json:"Id"`
 			RepoTags    []string
 			RepoDigests []string
+			Size        int64
+			Identity    struct{ Pull []struct{ Repository string } }
 		}
 		if err := json.Unmarshal(rr, &i); err != nil {
 			return nil, err
 		}
-		res = append(res, ImageInfo{ID: i.ID, Tags: i.RepoTags, RepoDigests: i.RepoDigests, Raw: rr})
+		info := ImageInfo{ID: i.ID, Tags: i.RepoTags, RepoDigests: i.RepoDigests, Size: i.Size, Raw: rr}
+		for _, p := range i.Identity.Pull {
+			info.PulledFrom = append(info.PulledFrom, p.Repository)
+		}
+		res = append(res, info)
 	}
 	return res, nil
 }
