@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -58,6 +59,8 @@ type Builder struct {
 	// Logger receives secrets resolved while probing databases (nil-safe, optional).
 	// It is deliberately not named Log to keep the diagnose callback above intact.
 	Logger *sysutil.Logger
+	// ImageDigest returns the digest a registry has for an image name; nil asks the real one.
+	ImageDigest func(ctx context.Context, name string) (string, error)
 }
 
 var prefixes = map[string]string{
@@ -199,15 +202,26 @@ func (b *Builder) Build(ctx context.Context) (*Inventory, error) {
 			noteDockerError("DOCKER_UNAVAILABLE", err)
 		} else {
 			inv.DockerVersion = ver
-			if containers, err = b.D.Containers(ctx, true); err != nil {
+			noteVanished := func(kind string, gone []dockerx.Vanished) {
+				for _, v := range gone {
+					n := fmt.Sprintf("%s_VANISHED: %s was removed while the backup looked at it and is not part of it", kind, v.Name)
+					inv.Notes = append(inv.Notes, n)
+					b.logf("%s", n)
+				}
+			}
+			var gone []dockerx.Vanished
+			if containers, gone, err = b.D.Containers(ctx, true); err != nil {
 				return nil, fmt.Errorf("docker containers: %w", err)
 			}
-			if volumes, err = b.D.Volumes(ctx); err != nil {
+			noteVanished("CONTAINER", gone)
+			if volumes, gone, err = b.D.Volumes(ctx); err != nil {
 				return nil, fmt.Errorf("docker volumes: %w", err)
 			}
-			if inv.Networks, err = b.D.Networks(ctx); err != nil {
+			noteVanished("VOLUME", gone)
+			if inv.Networks, gone, err = b.D.Networks(ctx); err != nil {
 				noteDockerError("DOCKER_NETWORK_INVENTORY_FAILED", err)
 			}
+			noteVanished("NETWORK", gone)
 		}
 	}
 	inv.Containers, inv.Volumes = containers, volumes
@@ -410,7 +424,8 @@ func (b *Builder) Build(ctx context.Context) (*Inventory, error) {
 		if group == "" {
 			group = v.Name
 		}
-		s := &model.Source{Kind: model.KindVolume, Name: v.Name, Volume: v.Name, Path: v.Mountpoint, Group: group, Project: v.Labels["com.docker.compose.project"],
+		dir, badState, badReason := volumeFiles(v, len(cs) > 0)
+		s := &model.Source{Kind: model.KindVolume, Name: v.Name, Volume: v.Name, Path: dir, Group: group, Project: v.Labels["com.docker.compose.project"],
 			Meta: map[string]string{"driver": v.Driver, "class": volumeClass(v.Name), "anonymous": fmt.Sprint(v.Anonymous)}}
 		var users []string
 		allExcluded := len(cs) > 0
@@ -428,10 +443,11 @@ func (b *Builder) Build(ctx context.Context) (*Inventory, error) {
 			s.State, s.Reason = model.StateExcluded, "excluded by configuration"
 		case allExcluded:
 			s.State, s.Reason = model.StateExcluded, "only used by excluded container(s)"
-		case v.Driver != "local" || (v.Options["type"] != "" && v.Options["type"] != "none"):
-			s.State, s.Reason = model.StateUnsupported, fmt.Sprintf("remote/custom volume driver (%s %s) is not host-accessible", v.Driver, v.Options["type"])
-		case !dirExists(v.Mountpoint):
-			s.State, s.Reason = model.StateUnsupported, "volume mountpoint not accessible on host"
+		case badState != "":
+			s.State, s.Reason = badState, badReason
+		}
+		if s.State == "" && dir != v.Mountpoint && hiddenFiles(v.Mountpoint, dir) {
+			inv.Notes = append(inv.Notes, fmt.Sprintf("BIND_VOLUME_HIDDEN_FILES: %s has files in %s that no container sees, because %s is mounted over them; they are not archived", v.Name, v.Mountpoint, dir))
 		}
 		if s.State == "" {
 			if r, ok := volCoveredBy[v.Name]; ok {
@@ -441,6 +457,14 @@ func (b *Builder) Build(ctx context.Context) (*Inventory, error) {
 			} else if r, ok := volBlocked[v.Name]; ok && !forced {
 				st, reason, _ := strings.Cut(r, "|")
 				s.State, s.Reason = dbBlockedState(st), blockedDBReason(reason)
+			}
+			// The directory of a bind volume can be part of a project. Its archive must not get
+			// a torn copy of a running database.
+			if s.State != "" && dir != v.Mountpoint {
+				if cov := coveringPath(dir); cov != nil {
+					cov.Excludes = append(cov.Excludes, dir)
+					cov.Note("raw database data dir " + dir + " excluded (volume " + v.Name + ": " + s.Reason + ")")
+				}
 			}
 		}
 		if s.State == "" {
@@ -682,13 +706,29 @@ func (b *Builder) Build(ctx context.Context) (*Inventory, error) {
 		}
 		inv.Images = infos
 		for _, im := range infos {
-			if len(im.RepoDigests) > 0 {
-				continue // pullable from a registry
+			var refs []string
+			for _, c := range containers {
+				if c.ImageID == im.ID && !excludedContainer[c.Name] && !slices.Contains(refs, c.Image) {
+					refs = append(refs, c.Image)
+				}
+			}
+			reason := builtHere
+			if cfg.Discovery.SaveCustomImages {
+				var moved []string
+				reason, moved = b.mustSave(ctx, im, refs)
+				inv.Notes = append(inv.Notes, moved...)
+			} else if len(pulledRepos(im)) > 0 {
+				reason = "" // nothing would be saved, so no registry is asked
+			}
+			if reason == "" {
+				continue
 			}
 			name := cmp.Or(strings.Join(im.Tags, ","), im.ID)
 			s := &model.Source{Kind: model.KindImage, Name: name, Image: im.ID, Group: "images", Meta: map[string]string{"tags": strings.Join(im.Tags, ",")}}
 			if !cfg.Discovery.SaveCustomImages {
 				s.State, s.Reason = model.StateExcluded, "custom image saving disabled"
+			} else {
+				s.Note(imageNote(im, reason))
 			}
 			for _, c := range containers {
 				if c.ImageID == im.ID && !excludedContainer[c.Name] {

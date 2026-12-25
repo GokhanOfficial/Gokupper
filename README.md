@@ -76,7 +76,7 @@ do not have to list your containers.
 | Source | How it is captured |
 | ------ | ------------------ |
 | Docker containers | image reference, env, ports, mounts, restart policy, labels |
-| Docker volumes | streamed as tar, optionally stopped first for consistency |
+| Docker volumes | streamed as tar, optionally stopped first for consistency; a `type=none,o=bind` volume from its host directory |
 | Bind mounts | streamed as tar from their host paths |
 | PostgreSQL | `pg_dump` logical dump per database, plus globals/roles |
 | MySQL / MariaDB | `mysqldump` per database, plus users/grants |
@@ -85,11 +85,15 @@ do not have to list your containers.
 | SQLite | `.backup` of each detected file, or a locked-file fallback copy |
 | Host directories | `per-child` (one archive per top-level project) or `whole` |
 | System configuration | `/etc/docker`, systemd units, cron, reverse proxy, firewall, sshd |
-| Custom images | locally built images that cannot be pulled again |
+| Images | every image in use that its registry does not offer to everybody (built here, private, deleted) |
 
 Each source is classified before the run: `protected`, `excluded`,
 `requires-config`, `unsupported` or `failed`. A **required** source that fails
 makes the set incomplete; an optional one is recorded as a warning.
+
+A container, volume or network that is removed while the backup looks at it does not
+stop the run. The log and the manifest name it (`CONTAINER_VANISHED`, ...); one that was
+only recreated is backed up in its new form.
 
 ## Requirements
 
@@ -435,7 +439,26 @@ A non-`crypt` remote is a fatal preflight failure unless
 ### `discovery`
 
 `docker`, `sqlite`, `probe_databases` (connect to classify instances),
-`save_custom_images` (keep locally built images that cannot be pulled).
+`save_custom_images` (keep images that cannot be pulled again).
+
+An image that a container uses is left out of the backup only when all of this is
+certain; in any doubt it is saved:
+
+- Docker has a record that it was **pulled**. An image that was built or loaded on
+  this host has none and is always saved. A repository digest is no such record: with
+  the containerd image store every local image has one.
+- Its registry offers exactly this image, by digest and by the tag the containers use,
+  **without a login**, right now. Images from private registries, deleted tags,
+  registries on this host or in a private network, a rate limit and a missing network
+  therefore all lead to a saved image.
+
+The question costs a few small requests per pulled image, at most a minute in total,
+and sends only the name the image was pulled by, never the name of a local image. No
+credentials are used. `discover` and `doctor` ask as well. `backup --dry-run` lists every
+image that would be saved with its size and the reason. If a tag already points to a
+newer image, the image is not saved, but the manifest has an `IMAGE_TAG_MOVED` note with
+the digest of the one in use. Set `save_custom_images` to `false` to save no images and
+ask no registry.
 
 ### `host_dirs`
 

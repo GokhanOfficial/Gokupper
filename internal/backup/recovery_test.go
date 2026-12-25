@@ -42,6 +42,10 @@ func newTestRunner(t *testing.T, dockerScript string) *Runner {
 	rc.Retries = 0
 	cfg.Rclone.AllowUnencrypted = true
 	return &Runner{
+		ImageDigest: func(_ context.Context, name string) (string, error) { // every image can be pulled
+			_, digest, _ := strings.Cut(name, "@")
+			return digest, nil
+		},
 		Cfg: cfg, Home: home, Version: "test", RC: rc, Repo: &repo.Repo{RC: rc},
 		D: &dockerx.Docker{Bin: bin}, Log: sysutil.NewLogger(filepath.Join(home, "logs"), 0, io.Discard),
 		Tmp: tmp, Status: status.Load(filepath.Join(home, "status.json"), "test", cfg.StatusHistory),

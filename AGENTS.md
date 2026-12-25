@@ -8,6 +8,7 @@ Pure Go stdlib (version and toolchain pinned in `go.mod`) with **zero third-part
 - `internal/backup` — preflight, concurrent streaming job runner (`r.mu` guards source state), interrupted-run `state/run.json` recovery, reporting.
 - `internal/restore` — phased DR (files → images → volumes → containers → DBs → apps), `safetar.ValidateArchive`, `--root` (files only), multi-distro `--install-deps`.
 - `internal/repo` — remote layout (`sets/`, `partial/`, `.gokupper-set`, two-phase commit, `latest.json` hint), verification, GFS + partial/incomplete retention.
+- `internal/registry` — anonymous image lookup (stdlib HTTP) for `internal/discover`.
 - `internal/discover` & `internal/dbs` — Docker/bind/SQLite (`O_NOFOLLOW`) discovery; PostgreSQL, MySQL/MariaDB, MongoDB, Redis/Valkey adapters.
 - `internal/sqlite` — SQLite file header and `sqlite3` CLI message helpers shared by discovery, backup and restore.
 - `internal/stream`, `internal/rclone`, `internal/dockerx` — tar/cmd streaming pipelines, rclone client (`extra_flags` propagated to all calls), Docker CLI wrapper.
@@ -39,6 +40,9 @@ Pure Go stdlib (version and toolchain pinned in `go.mod`) with **zero third-part
 - **`status.json` writes:** go through `status.Tracker` (`state/status.lock`, fresh re-read); `Save` must not write fields owned by `verify`/`restore`.
 - **Self-updater security:** enforce HTTPS + allowlisted redirects, host-scoped `GITHUB_TOKEN`, mandatory `SHA256SUMS`, `<new> version` self-check, and `.prev` rollback. `GOKUPPER_UPDATE_API_BASE` must remain restricted to loopback hosts (`127.0.0.1`, `::1`, `localhost`).
 - **SQLite locking:** the 10s busy cap applies only to WAL databases (rollback-journal DBs keep `timeouts.sqlite_busy_seconds`); `locked_fallback: "copy"` is permitted only when `-wal` and `-journal` are absent or empty.
+- **Images:** never treat `RepoDigests` as proof that an image can be pulled; the containerd store sets it for local images too. `discover.mustSave` leaves an image out only with a recorded pull and an anonymous confirmation from its registry (`internal/registry`). Every error means "save it"; never ask a registry for a name the image was not pulled by.
+- **Vanishing Docker objects:** list and inspect through `dockerx.inspectAll`. A second listing, not the error text, decides whether an object is gone or Docker is broken.
+- **Bind volumes:** the files of a `type=none,o=bind` volume are in `device`; its mountpoint is empty while no container runs. Discovery uses `volumeFiles`, never `Mountpoint` directly.
 - **DB adapter gotchas:** pass DB credentials via env/`password_file` and register literals with `Logger.AddSecret` (never CLI flags/logs). Preserve PostgreSQL `RestoreGlobals` skipping superuser password alters, MySQL `--raw` grants dumps, MongoDB `%20` password encoding, and Redis stale AOF cleanup before RDB restore.
 
 ## Privacy, Secrets & Testing

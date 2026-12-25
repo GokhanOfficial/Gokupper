@@ -63,6 +63,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deleted without `--overwrite`. The restore now stops and names it.
 - An empty volume gets the owner and mode of its directory from the backup.
 
+## [1.2.1] - 2026-12-25
+
+More complete backups. Existing sets stay valid and `config.json` needs no changes.
+
+### Changed
+
+- **Backups can grow.** Images that cannot be pulled again without a login are saved,
+  not only those without a repository digest. Run `gokupper backup --dry-run` after
+  upgrading to see which images are added and how large they are.
+- `discover`, `doctor` and `backup` ask the registries of pulled images whether the
+  image is still available. `save_custom_images: false` turns this off.
+- A bind volume in use whose host directory is missing is `requires_configuration`, so
+  the backup is incomplete (exit 3). It used to be an empty archive in a complete set.
+
+### Fixed
+
+- **Locally built images were not backed up with the containerd image store**, the
+  default of new Docker installations. They have a repository digest there and were
+  taken for images that can be pulled.
+- **Volumes with the options `type=none,o=bind` were backed up empty while no container
+  was running**, also when Gokupper had stopped the container itself, and always with
+  rootless Docker. Their files and SQLite databases are now read from the host
+  directory. Check older sets for empty archives of such volumes.
+- A container, volume or network that was removed between listing and inspecting
+  stopped the whole backup.
+
 ## [1.2.0] - 2026-12-23
 
 Safer restores, and much shorter runs on cloud remotes. Existing sets stay valid
@@ -330,7 +356,8 @@ remote and can rebuild it from scratch.
 - systemd `gokupper.service` / `gokupper.timer` and `apply-config` to sync
   `schedule.on_calendar` into a timer drop-in.
 
-[Unreleased]: https://github.com/GokhanOfficial/Gokupper/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/GokhanOfficial/Gokupper/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/GokhanOfficial/Gokupper/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.0...v1.1.1
