@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-25
+
+More complete backups. Existing sets stay valid and `config.json` needs no changes.
+
 ### Changed
 
 - **Backups can grow.** Images that cannot be pulled again without a login are saved,
@@ -296,7 +300,8 @@ remote and can rebuild it from scratch.
 - systemd `gokupper.service` / `gokupper.timer` and `apply-config` to sync
   `schedule.on_calendar` into a timer drop-in.
 
-[Unreleased]: https://github.com/GokhanOfficial/Gokupper/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/GokhanOfficial/Gokupper/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/GokhanOfficial/Gokupper/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/GokhanOfficial/Gokupper/compare/v1.1.0...v1.1.1
