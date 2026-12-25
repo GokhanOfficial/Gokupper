@@ -115,7 +115,10 @@ func buildInv(t *testing.T, dataDir string, hostDir string, pgMode string, mutat
 	if mutate != nil {
 		mutate(cfg)
 	}
-	b := &Builder{Cfg: cfg, D: &dockerx.Docker{Bin: bin}, Probe: true}
+	b := &Builder{Cfg: cfg, D: &dockerx.Docker{Bin: bin}, Probe: true, ImageDigest: func(_ context.Context, name string) (string, error) {
+		_, digest, _ := strings.Cut(name, "@") // every image can be pulled
+		return digest, nil
+	}}
 	inv, err := b.Build(context.Background())
 	if err != nil {
 		t.Fatalf("build: %v", err)

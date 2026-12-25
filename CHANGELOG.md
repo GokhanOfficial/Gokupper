@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Backups can grow.** Images that cannot be pulled again without a login are saved,
+  not only those without a repository digest. Run `gokupper backup --dry-run` after
+  upgrading to see which images are added and how large they are.
+- `discover`, `doctor` and `backup` ask the registries of pulled images whether the
+  image is still available. `save_custom_images: false` turns this off.
+- A bind volume in use whose host directory is missing is `requires_configuration`, so
+  the backup is incomplete (exit 3). It used to be an empty archive in a complete set.
+
+### Fixed
+
+- **Locally built images were not backed up with the containerd image store**, the
+  default of new Docker installations. They have a repository digest there and were
+  taken for images that can be pulled.
+- **Volumes with the options `type=none,o=bind` were backed up empty while no container
+  was running**, also when Gokupper had stopped the container itself, and always with
+  rootless Docker. Their files and SQLite databases are now read from the host
+  directory. Check older sets for empty archives of such volumes.
+- A container, volume or network that was removed between listing and inspecting
+  stopped the whole backup.
+
 ## [1.2.0] - 2026-12-23
 
 Safer restores, and much shorter runs on cloud remotes. Existing sets stay valid
