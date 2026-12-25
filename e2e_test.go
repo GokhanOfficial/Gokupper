@@ -401,7 +401,7 @@ func TestRestoreApplicationStartupRecognizesFailures(t *testing.T) {
 printf '%%s\n' "$*" >> "$GOKUPPER_TEST_DOCKER_LOG"
 case "$1:$2" in
   version:*) echo 29.0 ;;
-  ps:*) case "$*" in *Names*) printf 'app\nstandalone\n' ;; *) echo 'compose-id standalone-id' ;; esac ;;
+  ps:*) case "$*" in *ID*=*Names*) echo 'compose-id=app standalone-id=standalone' ;; *Names*) printf 'app\nstandalone\n' ;; *) echo 'compose-id standalone-id' ;; esac ;;
   inspect:compose-id)
     echo '[{"Id":"compose-id","Name":"/app","State":{"Running":true},"Config":{"Image":"test-app","Labels":{"com.docker.compose.project":"restore-test","com.docker.compose.project.working_dir":"%s","com.docker.compose.service":"app"}}},{"Id":"standalone-id","Name":"/standalone","State":{"Running":true},"Config":{"Image":"test-standalone"}}]'
     ;;
@@ -614,7 +614,7 @@ func TestRestoreProtectsLiveDatabases(t *testing.T) {
 printf '%s\n' "$*" >> "$GOKUPPER_TEST_DOCKER_LOG"
 case "$1:$2" in
 version:*) echo 29.0 ;;
-ps:*) case "$*" in *Names*) printf 'app-pg\napp-mongo\n' ;; *) echo 'app-pg-id app-mongo-id' ;; esac ;;
+ps:*) case "$*" in *ID*=*Names*) echo 'app-pg-id=app-pg app-mongo-id=app-mongo' ;; *Names*) printf 'app-pg\napp-mongo\n' ;; *) echo 'app-pg-id app-mongo-id' ;; esac ;;
 inspect:app-pg-id) echo '[`+pg+`,`+mongo+`]' ;;
 inspect:app-pg) echo '[`+pg+`]' ;;
 inspect:app-mongo) echo '[`+mongo+`]' ;;
