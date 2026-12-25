@@ -216,7 +216,8 @@ Disaster recovery from the newest valid complete set by default.
 - `--source ID` restores only one source (files only for that source).
 - `--dry-run` shows the phase plan and what would be written without creating
   local `state/`, `logs/`, or `tmp/` directories.
-- `--resume` continues an interrupted restore, skipping sources already done.
+- `--resume` continues an interrupted restore, skipping sources already done. A source
+  whose volume was recreated or whose files were removed since is restored again.
   If an extraction, SQLite replacement, or database import was interrupted
   mid-flight, `--resume` refuses to proceed silently until you inspect and pass
   `--overwrite`.
@@ -261,13 +262,24 @@ Sources that the backup configuration excludes, or that `--source` and `--files-
 leave out, are only counted and do not change the exit code.
 
 **Volumes.** Docker copies the files an image has at the path of an empty volume into
-that volume as soon as the container is created. Gokupper removes these image
-defaults before it restores, so a volume that did not exist or was empty ends up with
-exactly the content of the backup. A volume that already held files is treated as
-user data: its files are kept (`KEPT`) unless `--overwrite` is given. Volumes are
-created by Compose itself; external volumes and those without a Compose project get
-the labels and options they had. The data of an anonymous volume goes to the volume
-that the recreated container uses in its place.
+that volume as soon as the container is created. Gokupper therefore creates and fills
+named volumes, with the labels and options they had, before Compose creates the
+containers. A volume that did not exist or was empty ends up with exactly the content
+of the backup. A volume that already held files keeps them (`KEPT`) unless
+`--overwrite` is given. A restore never deletes files from a volume; only
+`--overwrite` replaces files, and with a SQLite database also its `-wal`, `-shm` and
+`-journal` files.
+
+- An anonymous volume exists only once its container does. Its image files are replaced
+  by the backed-up versions as long as nobody has used the volume. Files that only the
+  image has stay and are listed as `NOT IN THE BACKUP`. The same applies to a volume
+  that is empty in the backup.
+- If the compose file on the host configures a volume differently than the backup, the
+  volume is restored as it was backed up, a directory named only in that file is not
+  touched, and a warning tells you where the data is. Correct the compose file before
+  the next `docker compose up`: Compose then offers to delete and recreate the volume.
+- A symlink inside a volume is never followed. If one is in the way of a directory from
+  the backup, the restore stops and names it.
 
 ### `list`, `status`, `verify`
 
@@ -588,7 +600,7 @@ config and the crypt password, and nothing else.
    ```
 
    Phases run in a fixed order: files and system config, Docker images, volumes,
-   databases, then application start. When a source fails, the other sources of the
+   containers, databases, then application start. When a source fails, the other sources of the
    same phase are still restored, but no later phase starts, so nothing is built on
    incomplete data. The end of the output names every source that is missing. Fix the
    cause and continue with `--resume`. Services are not declared healthy until their

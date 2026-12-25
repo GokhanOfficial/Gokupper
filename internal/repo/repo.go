@@ -464,6 +464,9 @@ func loadUncommitted(doc document, id, base string) Loaded {
 	if len(archives) != len(cs.Files) {
 		return fail("checksums.json lists %d archives, the manifest %d", len(cs.Files), len(archives))
 	}
+	// The backup writes "complete" into the manifest before it commits the set. Without
+	// complete.json that never happened.
+	m.Complete = false
 	return Loaded{Manifest: &m, Checksums: &cs}
 }
 

@@ -201,6 +201,28 @@ func (p *dockerProject) anonymous() string {
 	return p.docker("inspect", "-f", `{{range .Mounts}}{{if eq .Destination "/anon"}}{{.Name}}{{end}}{{end}}`, p.container)
 }
 
+// volumeSource returns the ID of the source that backs up a volume.
+func (p *dockerProject) volumeSource(volume string) string {
+	p.t.Helper()
+	out, err := p.run("discover", "--json")
+	if err != nil {
+		p.t.Fatal(out)
+	}
+	var doc struct {
+		Sources []struct{ ID, Kind, Volume string }
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		p.t.Fatal(err)
+	}
+	for _, s := range doc.Sources {
+		if s.Kind == "volume" && s.Volume == volume {
+			return s.ID
+		}
+	}
+	p.t.Fatalf("no source for volume %s", volume)
+	return ""
+}
+
 // checkConfined stops the test before a backup could read anything that is not its own.
 func (p *dockerProject) checkConfined() {
 	p.t.Helper()
@@ -296,14 +318,25 @@ func TestDockerVolumeDisasterRecovery(t *testing.T) {
 	p.equal("after --overwrite", p.volumes(p.dataVolume(), p.sharedVolume()), want)
 }
 
-// The restore stops after the containers were created. The volumes then exist, but they belong to
-// the restore and must not count as user data when it continues.
+// A restore stops because archives are damaged, before or after the containers were created. What it
+// has created until then must not count as user data when it continues.
 func TestDockerVolumeRestoreResumes(t *testing.T) {
-	for _, flags := range [][]string{{"--resume"}, nil} {
-		t.Run(strings.Join(append([]string{"retry"}, flags...), " "), func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string // becomes part of the project path, where compose allows no comma
+		all     bool   // damage all volumes, or only the anonymous one, which is restored last
+		flags   []string
+		created bool // the container exists after the first attempt
+	}{
+		{"all --resume", true, []string{"--resume"}, false},
+		{"all new attempt", true, nil, false},
+		{"anonymous --resume", false, []string{"--resume"}, true},
+		{"anonymous new attempt", false, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			p := newDockerProject(t)
 			p.change()
 			want := p.volumes(p.dataVolume(), p.sharedVolume())
+			anonymous := p.volumeSource(p.anonymous())
 			if out, err := p.run("backup"); err != nil {
 				t.Fatalf("backup: %s", out)
 			}
@@ -314,6 +347,9 @@ func TestDockerVolumeRestoreResumes(t *testing.T) {
 			}
 			original := map[string][]byte{}
 			for _, a := range archives {
+				if !tc.all && filepath.Base(a) != anonymous+".tar.gz" {
+					continue
+				}
 				b, err := os.ReadFile(a)
 				if err != nil {
 					t.Fatal(err)
@@ -325,24 +361,86 @@ func TestDockerVolumeRestoreResumes(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if len(original) == 0 {
+				t.Fatalf("no archive of %s in %v", anonymous, archives)
+			}
 			if out, err := p.run("restore", "--yes"); err == nil || !strings.Contains(out, "sha256 mismatch") {
 				t.Fatalf("restore from damaged archives: %v\n%s", err, out)
 			}
-			if state := p.docker("inspect", "-f", "{{.State.Status}}", p.container); state != "created" {
-				t.Fatalf("the container is %s, want created", state)
+			state, _ := exec.Command("docker", "inspect", "-f", "{{.State.Status}}", p.container).Output()
+			if got := strings.TrimSpace(string(state)); (got == "created") != tc.created || (got != "" && !tc.created) {
+				t.Fatalf("container state after the failure: %q, want created=%v", got, tc.created)
 			}
 			for a, b := range original {
 				if err := os.WriteFile(a, b, 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			out, err := p.run(append([]string{"restore", "--yes"}, flags...)...)
+			out, err := p.run(append([]string{"restore", "--yes"}, tc.flags...)...)
 			if err != nil {
 				t.Fatalf("second restore: %v\n%s", err, out)
 			}
 			p.equal("after the second restore", p.volumes(p.dataVolume(), p.sharedVolume()), want)
-			if got := p.inContainer("cat /anon/note"); got != "user note" || t.Failed() {
+			if got := p.inContainer("cat /anon/note"); got != "user note" || strings.Contains(out, "KEPT: volume") || t.Failed() {
 				t.Fatalf("the container sees %q in its anonymous volume\n%s", got, out)
+			}
+		})
+	}
+}
+
+// The host can still have a compose file that binds a volume of the backup to a directory full of
+// live data. The restore has no business there, whatever the backup knows about the volume.
+func TestDockerRestoreLeavesPopulatedBindDirectoryAlone(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("volume exists=%v", existing), func(t *testing.T) {
+			p := newDockerProject(t)
+			p.change()
+			want := p.volumes(p.dataVolume())
+			if out, err := p.run("backup"); err != nil {
+				t.Fatalf("backup: %s", out)
+			}
+			p.compose("down", "-v")
+
+			live := filepath.Join(p.root, "live")
+			precious := map[string]string{"precious.txt": "live", "settings.ini": "live", "db/orders": "live"}
+			for name, content := range precious {
+				p.write(filepath.Join(live, name), content)
+			}
+			// Kept, because --overwrite is not given.
+			p.edit(filepath.Join(p.dir, "compose.yaml"), func(s string) string {
+				return strings.Replace(s, "  data:\n", "  data:\n    driver: local\n    driver_opts: {type: none, o: bind, device: "+live+"}\n", 1)
+			})
+			if existing {
+				p.compose("create")
+			}
+			out, err := p.run("restore", "--yes")
+			if err != nil {
+				t.Fatalf("restore: %v\n%s", err, out)
+			}
+			for name, content := range precious {
+				if b, err := os.ReadFile(filepath.Join(live, name)); err != nil || string(b) != content {
+					t.Errorf("%s = %q, %v, want %q", name, b, err, content)
+				}
+			}
+			if existing {
+				// Compose has bound the volume to the directory: missing files are added there.
+				if got := p.inContainer("cat /data/uploads/photo /data/settings.ini"); got != "photo\nlive" {
+					t.Errorf("the container sees %q", got)
+				}
+				if !strings.Contains(out, "KEPT") || !strings.Contains(out, filepath.Join(live, "settings.ini")) {
+					t.Errorf("the kept file is not reported")
+				}
+			} else {
+				p.equal("the volume", p.volumes(p.dataVolume()), want)
+				if got := p.inContainer("cat /data/settings.ini; ls /data"); !strings.HasPrefix(got, "user setting") || strings.Contains(got, "precious") {
+					t.Errorf("the container sees %q", got)
+				}
+				if !strings.Contains(out, "configures volume "+p.dataVolume()) || !strings.Contains(out, live) {
+					t.Errorf("the different compose file is not reported")
+				}
+			}
+			if t.Failed() {
+				t.Fatalf("restore output:\n%s", out)
 			}
 		})
 	}

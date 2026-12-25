@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -116,8 +117,7 @@ func (e *Engine) composeCommand(name string) string {
 }
 
 // createDocker recreates compose projects (create, not start) so networks and named volumes get
-// the right names, and leaves the volumes that were empty before without image files. Standalone
-// volumes are created when their archives are restored.
+// the right names. The volumes with an archive exist and are filled already, except anonymous ones.
 func (e *Engine) createDocker(ctx context.Context) error {
 	if e.inv == nil || e.opts.SourceID != "" {
 		return nil
@@ -152,7 +152,11 @@ func (e *Engine) createDocker(ctx context.Context) error {
 	for _, n := range names {
 		recreated[n] = true
 	}
-	if err := e.prepareVolumes(ctx, recreated); err != nil {
+	if err := e.createExternalVolumes(ctx, recreated); err != nil {
+		return err
+	}
+	before, err := e.observeVolumes(ctx)
+	if err != nil {
 		return err
 	}
 	var failures []error
@@ -164,15 +168,17 @@ func (e *Engine) createDocker(ctx context.Context) error {
 		for _, f := range p.files {
 			args = append(args, "-f="+f)
 		}
-		args = append(args, "create", "--no-recreate")
 		e.pf("[docker] compose create %s\n", n)
-		if _, err := e.D.Run(ctx, args...); err != nil {
+		// Without a terminal, compose never recreates a volume that differs from its file.
+		if _, err := e.D.Run(ctx, append(slices.Clone(args), "create", "--no-recreate")...); err != nil {
 			failures = append(failures, fmt.Errorf("compose project %s could not be created: %w", n, err))
 			e.manual = append(e.manual, fmt.Sprintf("compose project %s: run `docker compose -p %s --project-directory %s create` after fixing the error above", n, n, p.dir))
+			continue
 		}
+		e.reportComposeDifferences(ctx, n, args, before)
 	}
-	// Also after a failure or Ctrl+C: nobody could tell image files from user data later.
-	if err := e.clearImageDefaults(context.WithoutCancel(ctx)); err != nil {
+	// Also after a failure or Ctrl+C: later nobody can tell image files from user data.
+	if err := e.checkVolumes(context.WithoutCancel(ctx), before); err != nil {
 		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
@@ -296,6 +302,7 @@ func (e *Engine) checkDatabaseTargets(ctx context.Context, rs []model.SourceResu
 	if e.opts.Overwrite {
 		return nil
 	}
+	e.recheckDone(ctx, rs)
 	// Databases this restore already imported are not somebody else's data.
 	ours := map[[2]string]bool{}
 	for _, r := range e.man.Results {

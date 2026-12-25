@@ -50,39 +50,39 @@ func (g sourceGap) String() string {
 	return fmt.Sprintf("%s %s (%s): %s", g.Kind, g.Name, g.ID, g.Reason)
 }
 
-const maxKeptExamples = 20
+const maxListedFiles = 20
 
-// keptFiles counts the files of this host that a restore without --overwrite left in place although
-// the backup has a different version.
-type keptFiles struct {
+// fileList is a list of files that stays readable, and small in the journal, for any number of them.
+type fileList struct {
 	Count    int      `json:"count"`
-	Examples []string `json:"examples"` // at most maxKeptExamples paths
+	Examples []string `json:"examples"` // at most maxListedFiles paths
 }
 
-func (k *keptFiles) add(path string) {
+func (k *fileList) add(path string) {
 	k.Count++
-	if len(k.Examples) < maxKeptExamples {
+	if len(k.Examples) < maxListedFiles {
 		k.Examples = append(k.Examples, path)
 	}
 }
 
 // restoreReport is ReportName.
 type restoreReport struct {
-	SetID            string               `json:"set_id"`
-	SetComplete      bool                 `json:"set_complete"`
-	StartedAt        time.Time            `json:"started_at"`
-	FinishedAt       time.Time            `json:"finished_at"`
-	Result           string               `json:"result"` // success | incomplete | failed
-	Options          map[string]any       `json:"options"`
-	Restored         []string             `json:"restored"`
-	Missing          []sourceGap          `json:"missing"`            // the set has no archive
-	NotAttempted     []sourceGap          `json:"not_attempted"`      // failed, or behind a failed step
-	NotRequested     []sourceGap          `json:"not_requested"`      // left out by --files-only or --source
-	ExcludedAtBackup []sourceGap          `json:"excluded_at_backup"` // left out by the backup configuration
-	Kept             map[string]keptFiles `json:"kept"`
-	Failures         []string             `json:"failures"`
-	ManualActions    []string             `json:"manual_actions"`
-	Warnings         []string             `json:"warnings"`
+	SetID            string              `json:"set_id"`
+	SetComplete      bool                `json:"set_complete"`
+	StartedAt        time.Time           `json:"started_at"`
+	FinishedAt       time.Time           `json:"finished_at"`
+	Result           string              `json:"result"` // success | incomplete | failed
+	Options          map[string]any      `json:"options"`
+	Restored         []string            `json:"restored"`
+	Missing          []sourceGap         `json:"missing"`            // the set has no archive
+	NotAttempted     []sourceGap         `json:"not_attempted"`      // failed, or behind a failed step
+	NotRequested     []sourceGap         `json:"not_requested"`      // left out by --files-only or --source
+	ExcludedAtBackup []sourceGap         `json:"excluded_at_backup"` // left out by the backup configuration
+	Kept             map[string]fileList `json:"kept"`               // existing files that differ from the backup
+	ImageFiles       map[string]fileList `json:"image_files"`        // put into a volume by Docker, not in the backup
+	Failures         []string            `json:"failures"`
+	ManualActions    []string            `json:"manual_actions"`
+	Warnings         []string            `json:"warnings"`
 }
 
 // requested reports whether the options of this restore ask for a source.
@@ -167,7 +167,7 @@ func (e *Engine) finish(start time.Time, srcs []model.SourceResult, failed []str
 		SetID: e.man.SetID, SetComplete: e.man.Complete, StartedAt: start.UTC(), FinishedAt: time.Now().UTC(), Result: "success",
 		Options: map[string]any{"files_only": e.opts.FilesOnly, "source": e.opts.SourceID, "root": e.opts.Root,
 			"overwrite": e.opts.Overwrite, "resume": e.opts.Resume, "allow_incomplete": e.opts.AllowIncomplete},
-		Missing: missing, ExcludedAtBackup: excluded, Kept: map[string]keptFiles{}, Failures: failed, ManualActions: e.manual, Warnings: e.warnings,
+		Missing: missing, ExcludedAtBackup: excluded, Kept: map[string]fileList{}, ImageFiles: map[string]fileList{}, Failures: failed, ManualActions: e.manual, Warnings: e.warnings,
 	}
 	for _, r := range srcs {
 		if e.done[r.Source.ID] {
@@ -192,6 +192,9 @@ func (e *Engine) finish(start time.Time, srcs []model.SourceResult, failed []str
 		if k, ok := e.kept[r.Source.ID]; ok && k.Count > 0 {
 			rep.Kept[r.Source.ID] = k
 		}
+		if f, ok := e.imageFiles[r.Source.ID]; ok {
+			rep.ImageFiles[r.Source.ID] = f
+		}
 	}
 	switch {
 	case len(failed) > 0:
@@ -207,14 +210,14 @@ func (e *Engine) finish(start time.Time, srcs []model.SourceResult, failed []str
 		e.pf("WARNING: %s\n", w)
 	}
 	for _, r := range e.man.Results {
-		if k, ok := rep.Kept[r.Source.ID]; ok {
-			e.pf("KEPT: %s %s (%s): %d existing file(s) differ from the backup and were not replaced (use --overwrite to replace them):\n", r.Source.Kind, r.Source.Name, r.Source.ID, k.Count)
-			for _, p := range k.Examples {
-				e.pf("    %s\n", p)
-			}
-			if more := k.Count - len(k.Examples); more > 0 {
-				e.pf("    and %d more\n", more)
-			}
+		s := r.Source
+		if k, ok := rep.Kept[s.ID]; ok {
+			e.pf("KEPT: %s %s (%s): %d existing file(s) differ from the backup and were not replaced (use --overwrite to replace them):\n", s.Kind, s.Name, s.ID, k.Count)
+			e.pfFiles(k)
+		}
+		if f, ok := rep.ImageFiles[s.ID]; ok {
+			e.pf("NOT IN THE BACKUP: %s %s (%s): %d file(s) that Docker copied from the image are in the volume; delete them if they should not be there:\n", s.Kind, s.Name, s.ID, f.Count)
+			e.pfFiles(f)
 		}
 	}
 	for _, g := range append(slices.Clone(rep.Missing), rep.NotAttempted...) {
@@ -240,6 +243,15 @@ func (e *Engine) finish(start time.Time, srcs []model.SourceResult, failed []str
 		return &IncompleteError{SetID: e.man.SetID, Missing: len(rep.Missing)}
 	}
 	return nil
+}
+
+func (e *Engine) pfFiles(l fileList) {
+	for _, p := range l.Examples {
+		e.pf("    %s\n", p)
+	}
+	if more := l.Count - len(l.Examples); more > 0 {
+		e.pf("    and %d more\n", more)
+	}
 }
 
 // redactReport removes credentials from error texts. It works on the values, because a pattern
@@ -339,19 +351,20 @@ func sameContent(a, b io.Reader) bool {
 	}
 }
 
-func sameFile(a, b string) bool {
-	fa, err := os.Open(a)
+// sameFile compares a file in dir with another file.
+func sameFile(dir *os.Root, name, other string) bool {
+	if st, err := dir.Lstat(name); err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	a, err := dir.Open(name)
 	if err != nil {
 		return false
 	}
-	defer fa.Close()
-	fb, err := os.Open(b)
+	defer a.Close()
+	b, err := os.Open(other)
 	if err != nil {
 		return false
 	}
-	defer fb.Close()
-	if st, err := fa.Stat(); err != nil || !st.Mode().IsRegular() {
-		return false
-	}
-	return sameContent(fa, fb)
+	defer b.Close()
+	return sameContent(a, b)
 }

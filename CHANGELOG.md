@@ -37,8 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The data of an anonymous volume was restored to a volume that no container used.
 - The data of a local volume with the options `type=none,o=bind` was written below
   its mount point, where the container could not see it.
-- External volumes are created before `compose create`, which fails without them, and
-  volumes that Compose does not create keep their labels and options.
+- Volumes are created before `compose create` with the labels and options they had.
+  External volumes used to be missing, which made Compose fail.
+- `--resume` skipped a volume or database that had been recreated since the
+  interruption, and reported it as restored.
+- A symlink inside a volume could lead the restore to write outside of it.
+- A leftover `-wal`, `-shm` or `-journal` file next to a missing SQLite database was
+  deleted without `--overwrite`. The restore now stops and names it.
 - An empty volume gets the owner and mode of its directory from the backup.
 
 ## [1.2.0] - 2026-12-23

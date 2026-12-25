@@ -23,7 +23,7 @@ test-race:
 
 # Real containers: only on a Docker daemon that runs nothing else.
 test-docker:
-	GOKUPPER_DOCKER_TESTS=1 go test -run '^TestDocker' -count=1 -v .
+	GOKUPPER_DOCKER_TESTS=1 go test -timeout 15m -run '^TestDocker' -count=1 -v .
 
 dist:
 	VERSION="$(VERSION)" UPDATE_REPO="$(UPDATE_REPO)" ./build.sh

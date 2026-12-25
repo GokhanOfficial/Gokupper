@@ -139,6 +139,7 @@ jobs:
           grep -q '^--- PASS: TestDockerPopulatedDatabasesNeedOverwrite ' "$RUNNER_TEMP/docker-tests.log"
           grep -q '^--- PASS: TestDockerVolumeDisasterRecovery ' "$RUNNER_TEMP/docker-tests.log"
           grep -q '^--- PASS: TestDockerVolumeRestoreResumes ' "$RUNNER_TEMP/docker-tests.log"
+          grep -q '^--- PASS: TestDockerRestoreLeavesPopulatedBindDirectoryAlone ' "$RUNNER_TEMP/docker-tests.log"
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/docker-tests.log"; then exit 1; fi
 
   release:
