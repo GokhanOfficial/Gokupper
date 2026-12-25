@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"gokupper/internal/model"
@@ -23,15 +24,15 @@ import (
 // names sources and paths, so only the owner can read it.
 const ReportName = "last-restore.json"
 
-// IncompleteError reports a restore in which nothing failed, but the set has no archive of some of
-// the sources that were asked for.
+// IncompleteError reports a restore in which nothing failed, but not everything that was asked for
+// is on this host: the set does not have it, or existing data was kept in its place.
 type IncompleteError struct {
-	SetID   string
-	Missing int
+	SetID         string
+	Missing, Kept int // sources
 }
 
 func (e *IncompleteError) Error() string {
-	return fmt.Sprintf("restored everything set %s holds, but it has no archive of %d source(s); see NOT RESTORED above", e.SetID, e.Missing)
+	return fmt.Sprintf("not everything from set %s is on this host: %d source(s) NOT RESTORED, %d volume(s) or SQLite database(s) with KEPT data, see above", e.SetID, e.Missing, e.Kept)
 }
 
 // sourceGap is a source of the set whose data is not on this host after the restore.
@@ -74,7 +75,7 @@ type restoreReport struct {
 	Result           string              `json:"result"` // success | incomplete | failed
 	Options          map[string]any      `json:"options"`
 	Restored         []string            `json:"restored"`
-	Missing          []sourceGap         `json:"missing"`            // the set has no archive
+	Missing          []sourceGap         `json:"missing"`            // no archive in the set, or a part that cannot be restored
 	NotAttempted     []sourceGap         `json:"not_attempted"`      // failed, or behind a failed step
 	NotRequested     []sourceGap         `json:"not_requested"`      // left out by --files-only or --source
 	ExcludedAtBackup []sourceGap         `json:"excluded_at_backup"` // left out by the backup configuration
@@ -185,12 +186,19 @@ func (e *Engine) finish(start time.Time, srcs []model.SourceResult, failed []str
 		}
 		rep.NotAttempted = append(rep.NotAttempted, gapOf(r.Source, reason))
 	}
+	keptData := 0
 	for _, r := range e.man.Results {
+		if l := e.unlinked[r.Source.ID]; l.Count > 0 {
+			rep.Missing = append(rep.Missing, gapOf(r.Source, fmt.Sprintf("%d hard link(s) to files that were kept, for example %s", l.Count, l.Examples[0])))
+		}
 		if r.Archive != nil && !e.requested(r.Source) {
 			rep.NotRequested = append(rep.NotRequested, gapOf(r.Source, "not requested"))
 		}
 		if k, ok := e.kept[r.Source.ID]; ok && k.Count > 0 {
 			rep.Kept[r.Source.ID] = k
+			if r.Source.Kind == model.KindVolume || r.Source.Kind == model.KindSQLite {
+				keptData++
+			}
 		}
 		if f, ok := e.imageFiles[r.Source.ID]; ok {
 			rep.ImageFiles[r.Source.ID] = f
@@ -199,7 +207,7 @@ func (e *Engine) finish(start time.Time, srcs []model.SourceResult, failed []str
 	switch {
 	case len(failed) > 0:
 		rep.Result = "failed"
-	case len(rep.Missing) > 0:
+	case len(rep.Missing)+keptData > 0:
 		rep.Result = "incomplete"
 	}
 
@@ -239,8 +247,8 @@ func (e *Engine) finish(start time.Time, srcs []model.SourceResult, failed []str
 	if err := os.Remove(e.statePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("clear restore progress: %w", err)
 	}
-	if len(rep.Missing) > 0 {
-		return &IncompleteError{SetID: e.man.SetID, Missing: len(rep.Missing)}
+	if rep.Result == "incomplete" {
+		return &IncompleteError{SetID: e.man.SetID, Missing: len(rep.Missing), Kept: keptData}
 	}
 	return nil
 }
@@ -287,7 +295,7 @@ func (e *Engine) recordResult(rep restoreReport) {
 	}
 	// A rehearsal proves that the archives of a set can be restored. A set the backup itself
 	// calls incomplete is no such proof.
-	rehearsal := e.opts.Root != "/" && e.opts.SourceID == "" && !e.man.Partial && e.man.Complete
+	rehearsal := e.opts.Root != "/" && e.opts.SourceID == "" && !e.man.Partial && e.man.Complete && len(rep.Kept) == 0
 	if rep.Result == "incomplete" {
 		err = e.Status.SetRestoreIncomplete(rep.FinishedAt, rehearsal)
 	} else {
@@ -298,39 +306,105 @@ func (e *Engine) recordResult(rep restoreReport) {
 	}
 }
 
-// keptMember compares an archive member with what is already at its destination, and reports
-// whether extracting without --overwrite leaves something other than the backed-up version there.
-func keptMember(root, name string, h *tar.Header, content io.Reader) bool {
+// comparison is what sets the destination of an archive apart from its content.
+type comparison struct {
+	kept     fileList // existing files that differ from the backup
+	unlinked []string // hard links whose target is kept; tar would link them to the wrong content
+	missing  int      // members that the destination does not have
+	root     string   // name of the member for the destination itself
+}
+
+// compareArchive validates an archive and compares its members with what is at the destination.
+// check can refuse a member.
+func compareArchive(archive string, rules Rules, dest string, check func(name string) error) (*comparison, error) {
+	c := &comparison{}
+	differs := map[string]bool{}
+	writable := map[string]bool{}
+	var refused error
+	visit := func(name string, h *tar.Header, content io.Reader) {
+		if name == "." {
+			c.root = h.Name
+			return
+		}
+		if refused == nil && check != nil {
+			refused = check(name)
+		}
+		if refused != nil || h.Typeflag == tar.TypeXGlobalHeader {
+			return
+		}
+		target := filepath.Clean(h.Linkname)
+		exists, same := compareMember(dest, name, h, content)
+		if h.Typeflag == tar.TypeLink && differs[target] {
+			same = false // linked, but to the content that was kept
+		}
+		switch {
+		case !exists && h.Typeflag == tar.TypeLink && differs[target]:
+			c.unlinked = append(c.unlinked, h.Name)
+			differs[name] = true
+		case !exists:
+			c.missing++
+			refused = checkWritable(dest, name, writable)
+		case !same:
+			c.kept.add(filepath.Join(dest, name))
+			differs[name] = true
+		}
+	}
+	if _, err := scanArchive(archive, rules, visit); err != nil {
+		return nil, fmt.Errorf("archive rejected: %w", err)
+	}
+	return c, refused
+}
+
+// checkWritable finds a directory that tar could not create files in, before it has written half of
+// the archive. seen avoids repeated checks.
+func checkWritable(dest, name string, seen map[string]bool) error {
+	const writeAndSearch = 2 | 1
+	dir := filepath.Dir(filepath.Join(dest, name))
+	for !seen[dir] {
+		seen[dir] = true
+		if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) && dir != "/" {
+			dir = filepath.Dir(dir)
+			continue
+		}
+		if err := syscall.Access(dir, writeAndSearch); err != nil {
+			return fmt.Errorf("cannot write to %s: %w", dir, err)
+		}
+		break
+	}
+	return nil
+}
+
+// compareMember reports whether something exists where an archive member belongs, and whether it is
+// the backed-up version.
+func compareMember(root, name string, h *tar.Header, content io.Reader) (exists, same bool) {
 	path := filepath.Join(root, name)
 	st, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return false
+		return false, false
 	}
 	if err != nil {
-		return true // cannot be compared
+		return true, false // cannot be compared
 	}
 	switch h.Typeflag {
-	case tar.TypeXGlobalHeader:
-		return false
 	case tar.TypeDir:
 		st, err := os.Stat(path) // a symlink to a directory serves as well
-		return err != nil || !st.IsDir()
+		return true, err == nil && st.IsDir()
 	case tar.TypeSymlink:
 		target, err := os.Readlink(path)
-		return err != nil || target != h.Linkname
+		return true, err == nil && target == h.Linkname
 	case tar.TypeLink:
 		other, err := os.Lstat(filepath.Join(root, h.Linkname))
-		return err != nil || !os.SameFile(st, other)
+		return true, err == nil && os.SameFile(st, other)
 	}
 	if !st.Mode().IsRegular() || st.Size() != h.Size {
-		return true
+		return true, false
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return true
+		return true, false
 	}
 	defer f.Close()
-	return !sameContent(f, content)
+	return true, sameContent(f, content)
 }
 
 func sameContent(a, b io.Reader) bool {
@@ -351,8 +425,11 @@ func sameContent(a, b io.Reader) bool {
 	}
 }
 
-// sameFile compares a file in dir with another file.
-func sameFile(dir *os.Root, name, other string) bool {
+// sameDatabase compares a SQLite database in dir, which must not have an active log, with a backup of
+// one. Every write counts in the header, and `.backup` starts from a count of its own, so the same
+// content comes with different counters: bytes 24-27 (changes) and 92-99 (their copy and the version
+// of the library). All other bytes have to match.
+func sameDatabase(dir *os.Root, name, backup string) bool {
 	if st, err := dir.Lstat(name); err != nil || !st.Mode().IsRegular() {
 		return false
 	}
@@ -361,10 +438,18 @@ func sameFile(dir *os.Root, name, other string) bool {
 		return false
 	}
 	defer a.Close()
-	b, err := os.Open(other)
+	b, err := os.Open(backup)
 	if err != nil {
 		return false
 	}
 	defer b.Close()
-	return sameContent(a, b)
+	var headers [2][100]byte
+	for i, f := range []io.Reader{a, b} {
+		if _, err := io.ReadFull(f, headers[i][:]); err != nil {
+			return false
+		}
+		clear(headers[i][24:28])
+		clear(headers[i][92:100])
+	}
+	return headers[0] == headers[1] && sameContent(a, b)
 }

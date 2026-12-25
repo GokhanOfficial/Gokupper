@@ -159,6 +159,7 @@ func (e *Engine) createDocker(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	after := context.WithoutCancel(ctx) // Ctrl+C must not hide what compose has created
 	var failures []error
 	for _, n := range names {
 		p := projects[n]
@@ -170,15 +171,19 @@ func (e *Engine) createDocker(ctx context.Context) error {
 		}
 		e.pf("[docker] compose create %s\n", n)
 		// Without a terminal, compose never recreates a volume that differs from its file.
-		if _, err := e.D.Run(ctx, append(slices.Clone(args), "create", "--no-recreate")...); err != nil {
+		_, err := e.D.Run(ctx, append(slices.Clone(args), "create", "--no-recreate")...)
+		// Also after a failure: later nobody can tell image files from user data.
+		if rerr := e.recordNewVolumes(after, before); rerr != nil {
+			failures = append(failures, rerr)
+		}
+		if err != nil {
 			failures = append(failures, fmt.Errorf("compose project %s could not be created: %w", n, err))
 			e.manual = append(e.manual, fmt.Sprintf("compose project %s: run `docker compose -p %s --project-directory %s create` after fixing the error above", n, n, p.dir))
 			continue
 		}
 		e.reportComposeDifferences(ctx, n, args, before)
 	}
-	// Also after a failure or Ctrl+C: later nobody can tell image files from user data.
-	if err := e.checkVolumes(context.WithoutCancel(ctx), before); err != nil {
+	if err := e.checkVolumes(after, before); err != nil {
 		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
@@ -294,6 +299,44 @@ func (e *Engine) readyInstance(ctx context.Context, r model.SourceResult) (*dbs.
 	}
 }
 
+// forgetLostDatabases checks the dumps that an earlier run has imported. A database that is gone is
+// imported again, and with the last one of a server its accounts are.
+func (e *Engine) forgetLostDatabases(ctx context.Context, rs []model.SourceResult) error {
+	left := map[string]int{}
+	lost := map[string]bool{}
+	for _, r := range rs {
+		s := r.Source
+		if !e.done[s.ID] || s.Kind == model.KindPostgresGlobals || s.Kind == model.KindMySQLUsers {
+			continue
+		}
+		in, err := e.readyInstance(ctx, r)
+		if err != nil {
+			return err
+		}
+		exists := slices.ContainsFunc(in.DBs, func(db dbs.DBInfo) bool { return db.Name == s.DBName })
+		if s.Kind == model.KindRedis { // one unnamed dataset, restored while the server is stopped
+			found, err := dbs.AdapterFor(in.Kind).Occupied(ctx, &dbs.Env{D: e.D, Cfg: e.Cfg}, in, dbs.DBInfo{})
+			if err != nil {
+				return err
+			}
+			exists = in.C.Running || found != ""
+		}
+		if exists {
+			left[s.Container]++
+			continue
+		}
+		e.pf("  the restored database %s/%s is gone; restoring it again\n", s.Container, s.DBName)
+		delete(e.done, s.ID)
+		lost[s.Container] = true
+	}
+	for _, r := range rs {
+		if lost[r.Source.Container] && left[r.Source.Container] == 0 {
+			delete(e.done, r.Source.ID)
+		}
+	}
+	return nil
+}
+
 const needsOverwrite = "inspect it, then pass --overwrite to replace its data (existing files are replaced too)"
 
 // checkDatabaseTargets refuses to import into databases that already hold data unless
@@ -302,7 +345,6 @@ func (e *Engine) checkDatabaseTargets(ctx context.Context, rs []model.SourceResu
 	if e.opts.Overwrite {
 		return nil
 	}
-	e.recheckDone(ctx, rs)
 	// Databases this restore already imported are not somebody else's data.
 	ours := map[[2]string]bool{}
 	for _, r := range e.man.Results {
@@ -501,8 +543,14 @@ func (e *Engine) restoreConfig(ctx context.Context, r model.SourceResult) error 
 		return errors.New("config.json missing from config archive")
 	}
 	if members > 1 {
-		stage := filepath.Join(e.Home, "state", "restored-systemd")
-		if err := os.MkdirAll(stage, 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(e.Home, "state"), 0o700); err != nil {
+			return err
+		}
+		stage, err := unusedName(filepath.Join(e.Home, "state", "restored-systemd"))
+		if err != nil {
+			return err
+		}
+		if err := os.Mkdir(stage, 0o700); err != nil {
 			return err
 		}
 		if err := e.tarExtract(ctx, r.Source.ID, f.Name(), stage, "--exclude=config.json"); err != nil {
@@ -514,22 +562,38 @@ func (e *Engine) restoreConfig(ctx context.Context, r model.SourceResult) error 
 	if err != nil {
 		return err
 	}
-	dst := filepath.Join(e.Home, "config.json")
-	_, err = os.Lstat(dst)
-	switch {
-	case err == nil:
-		dst += ".restored"
-	case !errors.Is(err, os.ErrNotExist):
+	active := filepath.Join(e.Home, "config.json")
+	dst := active
+	if _, err := os.Lstat(active); err == nil {
+		if dst, err = unusedName(active + ".restored"); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := sysutil.WriteFileAtomic(dst, data, 0o600); err != nil {
 		return err
 	}
 	e.pf("restored config: %s\n", dst)
-	if strings.HasSuffix(dst, ".restored") {
+	if dst != active {
 		e.manual = append(e.manual, "a config.json already exists; the backed-up one was written to "+dst)
 	}
 	return nil
+}
+
+// unusedName returns path, or path.2, path.3, ... when files of an earlier recovery are there.
+func unusedName(path string) (string, error) {
+	for n := 2; ; n++ {
+		name := path
+		if n > 2 {
+			name = fmt.Sprintf("%s.%d", path, n-1)
+		}
+		if _, err := os.Lstat(name); errors.Is(err, os.ErrNotExist) {
+			return name, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
 }
 
 // ---- repository discovery without local config ----

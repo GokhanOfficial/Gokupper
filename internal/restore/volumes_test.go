@@ -56,13 +56,20 @@ case "$1 $2" in
 	device=
 	for a; do case "$a" in --opt=device=*) device=${a#--opt=device=} ;; esac; done
 	new "$last" "$device" ;;
-"info -f") echo "$S" ;;
-"ps -a") case "$*" in *--filter*) cat "$S"/containers/* 2>/dev/null ;; *) ls "$S/containers" ;; esac ;;
-"inspect -f") echo 'true|' ;;
+"info -f") cat "$S/daemon" 2>/dev/null || echo daemon-1 ;;
+"ps -a") ls "$S/containers" ;;
+"ps -aq") ls "$S/containers" ;; # every container has every volume here
+"ps "*) grep -l running "$S"/containers/* 2>/dev/null | xargs -r -n 1 basename ;;
+"inspect -f")
+	case "$*" in
+	*StartedAt*) shift 3; for c; do if grep -q created "$S/containers/$c"; then echo 0001-01-01T00:00:00Z; else echo 2026-01-01T00:00:00Z; fi; done ;;
+	*) echo 'true|' ;;
+	esac ;;
 "inspect "*)
 	hook inspect
 	[ -f "$S/containers/$last" ] || { echo "no such object" >&2; exit 1; }
-	sed "s/OLD/$(cat "$S/anonymous")/" "$S/inspect.json" ;;
+	f="$S/inspect.json"; if [ -f "$S/now.json" ]; then f="$S/now.json"; fi
+	sed "s/OLD/$(cat "$S/anonymous")/" "$f" ;;
 "start "*) hook start; echo running > "$S/containers/$last" ;;
 "compose "*)
 	case "$*" in
@@ -162,12 +169,17 @@ func (d *daemon) publish(options map[string]string) {
 	if err != nil {
 		d.t.Fatal(err)
 	}
+	d.publishInventory(strings.Replace(string(inspect), "OLD", oldAnonymous, 1), options)
+}
+
+func (d *daemon) publishInventory(containers string, options map[string]string) {
+	d.t.Helper()
 	volumes := mustJSON(d.t, []map[string]any{
 		{"Name": "app_data", "Driver": "local", "Labels": map[string]string{labelComposeProject: "app"}, "Options": options},
 		{"Name": oldAnonymous, "Driver": "local", "Labels": map[string]string{labelAnonymousVolume: ""}},
 	})
 	d.archive("dinv-1", model.Source{Kind: model.KindDockerInventory}, tarGz(d.t, gzEntry{"inventory.json", []byte("{}")},
-		gzEntry{"containers.json", []byte(strings.Replace(string(inspect), "OLD", oldAnonymous, 1))}, gzEntry{"volumes.json", volumes}))
+		gzEntry{"containers.json", []byte(containers)}, gzEntry{"volumes.json", volumes}))
 	m := model.Manifest{SetID: testSetID, OS: "linux", Arch: runtime.GOARCH, Complete: true, Results: d.set}
 	cs := repo.Checksums{Files: map[string]repo.FileSum{}}
 	for _, r := range d.set {
@@ -234,6 +246,15 @@ func (d *daemon) must(err error) {
 	d.t.Helper()
 	if err != nil {
 		d.t.Fatalf("restore: %v\n%s", err, d.out.String())
+	}
+}
+
+// mustKeep is must for a restore that leaves different data in place.
+func (d *daemon) mustKeep(err error) {
+	d.t.Helper()
+	var incomplete *IncompleteError
+	if !errors.As(err, &incomplete) || d.report().Result != "incomplete" {
+		d.t.Fatalf("err = %v, want an incomplete restore\n%s", err, d.out.String())
 	}
 }
 
@@ -322,7 +343,7 @@ func TestExistingVolumeFilesAreKeptAndReported(t *testing.T) {
 			if known {
 				d.put("docker/known/app_data", "earlier")
 			}
-			d.must(d.restore(Options{}))
+			d.mustKeep(d.restore(Options{}))
 			d.expect(d.volume("app_data"), map[string]string{"conf": "live", "mine": "live", "extra": "user"})
 			if k := d.report().Kept["vol-1"]; k.Count != 1 || k.Examples[0] != d.volume("app_data")+"/conf" {
 				t.Errorf("kept = %+v", k)
@@ -437,7 +458,7 @@ func TestKilledRestoreNeverTouchesNewerData(t *testing.T) {
 			// A container ran, wrote these files and was removed. Another one was only created.
 			d.put(d.volume("app_data")+"/written", "live")
 			d.put(d.anonymous()+"/written", "live")
-			d.must(d.restore(Options{Resume: resume}))
+			d.mustKeep(d.restore(Options{Resume: resume})) // the image files of the anonymous volume stay
 			for _, dir := range []string{d.volume("app_data"), d.anonymous()} {
 				if b, err := os.ReadFile(dir + "/written"); err != nil || string(b) != "live" {
 					t.Errorf("data written to %s after the interruption is gone: %q, %v", dir, b, err)
@@ -470,7 +491,11 @@ func TestInterruptedAnonymousVolume(t *testing.T) {
 					d.put(d.anonymous()+"/conf", "IMAGE") // same size as the image file
 					want["conf"] = "IMAGE"
 				}
-				d.must(d.restore(Options{Resume: resume}))
+				if err := d.restore(Options{Resume: resume}); used {
+					d.mustKeep(err)
+				} else {
+					d.must(err)
+				}
 				d.expect(d.anonymous(), want)
 				if got := d.report().Kept["vol-2"].Count; (got == 1) != used {
 					t.Errorf("%d kept files, used = %v", got, used)
@@ -522,14 +547,15 @@ func TestUnknownAnonymousVolumeFailsTheRestore(t *testing.T) {
 			d := newDaemon(t)
 			d.put("docker/hooks/inspect", hook)
 			err := d.restore(Options{})
-			if err == nil || !strings.Contains(err.Error(), "vol-2") {
+			if err == nil || !strings.Contains(err.Error(), "container app-web-1") {
 				t.Errorf("err = %v\n%s", err, d.out.String())
 			}
 			if _, err := os.Stat(d.volume(oldAnonymous)); !os.IsNotExist(err) {
 				t.Errorf("the data went to a volume with the old name: %v", err)
 			}
 			os.Remove(filepath.Join(d.state, "hooks", "inspect"))
-			d.must(d.restore(Options{Resume: true}))
+			// Nobody recorded what was in the new volume, so its files count as existing data.
+			d.mustKeep(d.restore(Options{Resume: true}))
 		})
 	}
 	t.Run("single source without its container", func(t *testing.T) {
@@ -606,4 +632,263 @@ func TestUncommittedSetIsNotAProof(t *testing.T) {
 		t.Error("a set without complete.json is recorded as complete")
 	}
 	d.says("INCOMPLETE")
+}
+
+// ---- second review ----
+
+// Finding 1: whoever starts a container after `compose create` owns what is in its volume.
+func TestStartedContainerOwnsItsAnonymousVolume(t *testing.T) {
+	anon := `"$S/volumes/$(cat "$S/anonymous")/_data/conf"`
+	for name, hooks := range map[string]map[string]string{
+		"before the record":       {"created": "echo running > \"$S/containers/app-web-1\"; echo live > " + anon + "\n"},
+		"after the record":        {"rclone": "live"},
+		"after an earlier record": {"later": "live"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDaemon(t)
+			if h := hooks["created"]; h != "" {
+				d.put("docker/hooks/created", h)
+			}
+			if hooks["rclone"] != "" { // the container starts while the archive is downloaded
+				real, err := exec.LookPath("rclone")
+				if err != nil {
+					t.Fatal(err)
+				}
+				d.put("bin/rclone", "#!/bin/sh\nS="+d.state+"\ncase \"$*\" in *cat*vol-2*) echo exited > \"$S/containers/app-web-1\" ;; esac\nexec "+real+" \"$@\"\n")
+				os.Chmod(filepath.Join(d.root, "bin", "rclone"), 0o755)
+			}
+			if hooks["later"] != "" {
+				archive := filepath.Join(d.remoteDir(), "a", "vol-2.tar.gz")
+				good, _ := os.ReadFile(archive)
+				d.put(archive, strings.Repeat("x", len(good)))
+				if err := d.restore(Options{}); err == nil {
+					t.Fatal("a damaged archive was restored")
+				}
+				d.put(archive, string(good))
+				// Another daemon with a volume of the same name proves nothing about this one.
+				d.put("docker/daemon", "daemon-2")
+			}
+			d.mustKeep(d.restore(Options{Resume: hooks["later"] != ""}))
+			if b, _ := os.ReadFile(d.anonymous() + "/conf"); string(b) == "user" {
+				t.Errorf("existing data was replaced\n%s", d.out.String())
+			}
+			if d.report().Kept["vol-2"].Count != 1 {
+				t.Errorf("kept = %+v", d.report().Kept)
+			}
+		})
+	}
+}
+
+// Finding 2: the containers must see the restored data where they saw it before.
+func TestContainerMustUseTheRestoredVolume(t *testing.T) {
+	const good = `{"Type":"volume","Name":"app_data","Destination":"/data"},{"Type":"volume","Name":"OLD","Destination":"/anon"}`
+	for _, tc := range []struct{ name, mounts, hostConfig, want string }{
+		{"other volume", strings.Replace(good, "app_data", "app_other", 1), "", "app_other"},
+		{"no volume", `{"Type":"volume","Name":"OLD","Destination":"/anon"}`, "", "/data"},
+		{"other subpath", good, `"Mounts":[{"Type":"volume","Source":"app_data","Target":"/data","VolumeOptions":{"Subpath":"new"}}]`, "new"},
+		{"hidden by a bind mount", good + `,{"Type":"bind","Source":"/srv","Destination":"/data/uploads"}`, "", "/data/uploads"},
+		{"hidden by a tmpfs", good, `"Tmpfs":{"/data/cache":""}`, "/data/cache"},
+		{"unchanged", good, `"Tmpfs":{"/run":""}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDaemon(t)
+			d.put("docker/now.json", `[{"Id":"c1","Name":"/app-web-1","State":{},"Config":{"Image":"app","Labels":{"com.docker.compose.project":"app"}},"HostConfig":{`+tc.hostConfig+`},"Mounts":[`+tc.mounts+`]}]`)
+			err := d.restore(Options{})
+			log, _ := os.ReadFile(filepath.Join(d.state, "log"))
+			if tc.want == "" {
+				d.must(err)
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "app-web-1") || !strings.Contains(err.Error(), "app_data") || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want container, volume and %q", err, tc.want)
+			}
+			if strings.Contains(string(log), "\nstart ") {
+				t.Errorf("a container was started:\n%s", log)
+			}
+		})
+	}
+}
+
+func TestContainersThatSharedAnAnonymousVolumeMustStillShareIt(t *testing.T) {
+	d := newDaemon(t)
+	web, err := os.ReadFile(filepath.Join(d.state, "inspect.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	one := strings.TrimSuffix(strings.TrimPrefix(string(web), "["), "]")
+	worker := strings.NewReplacer(`"c1"`, `"c2"`, "app-web-1", "app-worker-1").Replace(one)
+	d.put("docker/inspect.json", "["+one+","+worker+"]")
+	// publish writes this inventory; the host then answers for each container.
+	raw := strings.ReplaceAll("["+one+","+worker+"]", "OLD", oldAnonymous)
+	d.publishInventory(raw, nil)
+	d.put("docker/hooks/inspect", `case "$last" in
+app-worker-1) echo '`+strings.Replace("["+worker+"]", "OLD", strings.Repeat("c", 64), 1)+`'; exit 0 ;;
+app-web-1) echo '[`+one+`]' | sed "s/OLD/$(cat "$S/anonymous")/"; exit 0 ;;
+esac
+`)
+	d.put("docker/hooks/created", "echo created > \"$S/containers/app-worker-1\"\n")
+	if err := d.restore(Options{}); err == nil || !strings.Contains(err.Error(), "app-worker-1") || !strings.Contains(err.Error(), "/anon") {
+		t.Fatalf("err = %v\n%s", err, d.out.String())
+	}
+}
+
+// Finding 3: --resume looks at the files, and never replaces what somebody changed meanwhile.
+func TestResumeCompletesFinishedSources(t *testing.T) {
+	for _, overwrite := range []bool{false, true} {
+		t.Run(fmt.Sprintf("overwrite=%v", overwrite), func(t *testing.T) {
+			d := newDaemon(t)
+			project := filepath.Join(d.root, "srv", "project")
+			member := func(name string) string { return strings.TrimPrefix(project, "/") + "/" + name }
+			d.archive("proj-1", model.Source{Kind: model.KindProject, Path: project}, tarGz(t, gzEntry{member("a"), []byte("user")}, gzEntry{member("b"), []byte("user")}))
+			d.publish(nil)
+			d.put("docker/hooks/start", "exit 1\n")
+			if err := d.restore(Options{Overwrite: overwrite}); err == nil {
+				t.Fatal("the application must not start here")
+			}
+			d.put("docker/hooks/start", "")
+			for _, lost := range []string{d.volume("app_data") + "/extra", project + "/a"} {
+				if err := os.Remove(lost); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.put(d.volume("app_data")+"/conf", "changed since")
+			d.mustKeep(d.restore(Options{Resume: true, Overwrite: overwrite}))
+			d.expect(d.volume("app_data"), map[string]string{"conf": "changed since", "extra": "user"})
+			d.expect(project, map[string]string{"a": "user", "b": "user"})
+			if k := d.report().Kept; len(k) != 1 || k["vol-1"].Count != 1 {
+				t.Errorf("kept = %+v", k)
+			}
+		})
+	}
+}
+
+// Finding 4: a write-ahead log next to an identical database holds transactions of its own.
+func TestSQLiteWithActiveLogIsNotIdentical(t *testing.T) {
+	database := func(t *testing.T) (*daemon, []byte) {
+		d, db := newDaemon(t), sqliteDB(t)
+		d.archive("db-1", model.Source{Kind: model.KindSQLite, Volume: "app_data", Path: "/x/app.db", Meta: map[string]string{"volume_relpath": "/app.db"}},
+			tarGz(t, gzEntry{"meta.json", []byte(`{}`)}, gzEntry{"database.sqlite", db}))
+		d.publish(nil)
+		d.put("docker/known/app_data", "earlier")
+		d.put(d.volume("app_data")+"/app.db", string(db))
+		return d, db
+	}
+	for _, suffix := range []string{"-wal", "-journal"} {
+		d, _ := database(t)
+		d.put(d.volume("app_data")+"/app.db"+suffix, "transactions")
+		d.mustKeep(d.restore(Options{}))
+		if d.report().Kept["db-1"].Count != 1 {
+			t.Errorf("%s: kept = %+v", suffix, d.report().Kept)
+		}
+	}
+	d, _ := database(t)
+	d.put(d.volume("app_data")+"/app.db-wal", "") // checkpointed: nothing in it
+	d.must(d.restore(Options{}))
+
+	t.Run("in use", func(t *testing.T) {
+		d, db := database(t)
+		d.put(d.volume("app_data")+"/app.db", "live")
+		d.put(d.volume("app_data")+"/app.db-wal", "live")
+		d.put("docker/containers/other", "running")
+		err := d.restore(Options{Overwrite: true})
+		if err == nil || !strings.Contains(err.Error(), "running") {
+			t.Fatalf("err = %v\n%s", err, d.out.String())
+		}
+		d.expect(d.volume("app_data"), with(map[string]string{"app.db": "live", "app.db-wal": "live"}))
+		d.put("docker/containers/other", "exited")
+		d.must(d.restore(Options{Overwrite: true}))
+		d.expect(d.volume("app_data"), with(map[string]string{"app.db": string(db)}))
+	})
+}
+
+// Finding 6: tar would link the new name to the file that was kept.
+func TestHardLinkToAKeptFileIsNotCreated(t *testing.T) {
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "a"), []byte("backup"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"b", "b*[c]"} {
+		if err := os.Link(filepath.Join(src, "a"), filepath.Join(src, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(src, "bx[c]"), []byte("other"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := exec.Command("tar", "-C", src, "-cz", "./a", "./b", "./b*[c]", "./bx[c]").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newDaemon(t)
+	d.archive("vol-1", model.Source{Kind: model.KindVolume, Volume: "app_data"}, archive)
+	d.publish(nil)
+	d.put("docker/known/app_data", "earlier")
+	d.put(d.volume("app_data")+"/a", "live")
+	d.mustKeep(d.restore(Options{}))
+	d.expect(d.volume("app_data"), map[string]string{"a": "live", "bx[c]": "other"})
+	d.says("NOT RESTORED: volume vol-1", "hard link", d.volume("app_data")+"/b")
+	d.mustKeep(d.restore(Options{})) // the same again, now that nothing else is missing
+	d.expect(d.volume("app_data"), map[string]string{"a": "live", "bx[c]": "other"})
+	d.must(d.restore(Options{Overwrite: true}))
+	d.expect(d.volume("app_data"), map[string]string{"a": "backup", "b": "backup", "b*[c]": "backup", "bx[c]": "other"})
+}
+
+// Two databases in an anonymous volume whose image has files in their place, next to its archive.
+func TestSQLiteInAnonymousVolumeReplacesImageFiles(t *testing.T) {
+	d, db := newDaemon(t), sqliteDB(t)
+	want := with(map[string]string{"sample": "image"})
+	for _, name := range []string{"one.db", "sub/two.db"} {
+		d.put("docker/anon-image/"+name, "image")
+		d.archive(name[:3], model.Source{Kind: model.KindSQLite, Volume: oldAnonymous, Path: "/x/" + name, Meta: map[string]string{"volume_relpath": "/" + name}},
+			tarGz(t, gzEntry{"meta.json", []byte(`{}`)}, gzEntry{"database.sqlite", db}))
+		want[name] = string(db)
+	}
+	d.publish(nil)
+	d.must(d.restore(Options{}))
+	d.expect(d.anonymous(), want)
+}
+
+// `docker compose run` and removed services leave stopped containers behind. Compose does not create
+// them again, which must not stop the restore of everything else.
+func TestStoppedLeftoverContainerDoesNotBlockTheRestore(t *testing.T) {
+	d := newDaemon(t)
+	inspect, err := os.ReadFile(filepath.Join(d.state, "inspect.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leftover := strings.Repeat("c", 64)
+	d.archive("vol-3", model.Source{Kind: model.KindVolume, Volume: leftover}, tarGz(t, gzEntry{"old", []byte("user")}))
+	web := strings.Replace(strings.TrimSpace(string(inspect)), "OLD", oldAnonymous, 1)
+	d.publishInventory(strings.TrimSuffix(web, "]")+`,{"Id":"c9","Name":"/app-run-1","State":{"Running":false},"Config":{"Image":"app","Labels":{"com.docker.compose.project":"app"}},"Mounts":[{"Type":"volume","Name":"`+leftover+`","Destination":"/anon"}]}]`, nil)
+	d.must(d.restore(Options{}))
+	d.expect(d.volume(leftover), map[string]string{"old": "user"})
+	d.says("MANUAL ACTION: the data of anonymous volume "+leftover, "app-run-1 at /anon")
+}
+
+// The backup of a database never is byte for byte the database itself. That is no difference.
+func TestUnchangedDatabaseIsNotReportedAsKept(t *testing.T) {
+	d := newDaemon(t)
+	live := filepath.Join(d.volume("app_data"), "app.db")
+	d.put("docker/known/app_data", "earlier")
+	d.put(live, "")
+	sql := func(db, script string) {
+		t.Helper()
+		if out, err := exec.Command("sqlite3", db, script).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	sql(live, "pragma journal_mode=wal; create table t(a); insert into t values(1); update t set a=2")
+	copied := filepath.Join(d.root, "copy.db")
+	sql(live, ".backup main "+copied)
+	a, _ := os.ReadFile(live)
+	b, err := os.ReadFile(copied)
+	if err != nil || string(a) == string(b) {
+		t.Fatalf("the fixture shows no difference: %v", err)
+	}
+	d.archive("db-1", model.Source{Kind: model.KindSQLite, Volume: "app_data", Path: "/x/app.db", Meta: map[string]string{"volume_relpath": "/app.db"}},
+		tarGz(t, gzEntry{"meta.json", []byte(`{}`)}, gzEntry{"database.sqlite", b}))
+	d.publish(nil)
+	d.must(d.restore(Options{}))
+	sql(live, "update t set a=3")
+	d.mustKeep(d.restore(Options{}))
 }

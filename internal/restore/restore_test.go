@@ -1455,3 +1455,69 @@ func TestPreflightRefusesDumpLargerThanFreeSpace(t *testing.T) {
 		t.Fatalf("preflight = %v", err)
 	}
 }
+
+// ---- second review: tar errors, recovery files ----
+
+func TestFailedTarKeepsTheExtractionMark(t *testing.T) {
+	f := newFixture(t)
+	f.withTmp()
+	dest := filepath.Join(f.dir, "dest")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.writeScript("tar", "#!/bin/sh\necho half > '"+dest+"/a'\necho 'tar: b: Cannot open: Permission denied' >&2\necho 'tar: Exiting with failure status due to previous errors' >&2\nexit 2\n")
+	t.Setenv("PATH", f.bin+":"+os.Getenv("PATH"))
+	if err := f.e.tarExtract(context.Background(), "src", "unused", dest); err == nil {
+		t.Fatal("tar failed")
+	}
+	if !f.e.extracting["src"] || !slices.Contains(f.journal().Extracting, "src") {
+		t.Error("tar had written a file, but the source is no longer marked as half extracted")
+	}
+}
+
+func TestConfigRecoveryKeepsEarlierRecoveries(t *testing.T) {
+	f := newFixture(t)
+	f.withTmp()
+	if err := os.WriteFile(filepath.Join(f.home, "config.json"), []byte("active"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	read := func(name string) string {
+		b, _ := os.ReadFile(filepath.Join(f.home, name))
+		return string(b)
+	}
+	for _, v := range []string{"first", "second", "third"} {
+		r := model.SourceResult{Source: model.Source{ID: "cfg", Kind: model.KindConfig},
+			Archive: f.archive("recovery/cfg.tar.gz", tarGz(t, gzEntry{"config.json", []byte(v)}, gzEntry{"systemd/gokupper.timer", []byte(v)}))}
+		if err := f.e.restoreConfig(context.Background(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]string{
+		"config.json": "active", "config.json.restored": "first", "config.json.restored.2": "second", "config.json.restored.3": "third",
+		"state/restored-systemd/systemd/gokupper.timer": "first", "state/restored-systemd.3/systemd/gokupper.timer": "third",
+	} {
+		if got := read(name); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// --resume must not trust the journal about databases that somebody dropped.
+func TestResumeForgetsDroppedDatabases(t *testing.T) {
+	for _, tc := range []struct {
+		name, db string
+		forgets  bool
+	}{{"still there", "app", false}, {"dropped", "gone", true}} {
+		f, rs := pgFixture(t)
+		t.Setenv("FAKE_PG_OBJECTS", "7")
+		rs[1].Source.DBName = tc.db
+		f.e.man.Results = rs
+		f.e.done[rs[0].Source.ID], f.e.done[rs[1].Source.ID] = true, true
+		if err := f.e.forgetLostDatabases(context.Background(), rs); err != nil {
+			t.Fatal(err)
+		}
+		if f.e.done[rs[1].Source.ID] == tc.forgets || f.e.done[rs[0].Source.ID] == tc.forgets {
+			t.Errorf("%s: done = %v", tc.name, f.e.done)
+		}
+	}
+}

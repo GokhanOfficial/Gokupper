@@ -303,8 +303,8 @@ func TestDockerVolumeDisasterRecovery(t *testing.T) {
 	}
 	live[p.dataVolume()+"/app.db"] = "1,2,3,4"
 	out, err = p.run("restore", "--yes")
-	if err != nil {
-		t.Fatalf("restore into live volumes: %v\n%s", err, out)
+	if exitCode(err) != 3 {
+		t.Fatalf("restore into live volumes: exit %d, want 3\n%s", exitCode(err), out)
 	}
 	p.equal("after a restore into live volumes", p.volumes(p.dataVolume(), p.sharedVolume()), live)
 	for _, kept := range []string{"settings.ini", "app.db"} {
@@ -312,6 +312,13 @@ func TestDockerVolumeDisasterRecovery(t *testing.T) {
 			t.Errorf("the restore does not say that it kept %s:\n%s", kept, out)
 		}
 	}
+	if out, err := p.run("restore", "--yes", "--overwrite"); err == nil || !strings.Contains(out, "in use by a running container") {
+		t.Fatalf("the database of a running container was replaced: %v\n%s", err, out)
+	}
+	if got := p.volumes(p.dataVolume())[p.dataVolume()+"/app.db"]; got != "1,2,3,4" {
+		t.Fatalf("a refused restore changed the database: %s", got)
+	}
+	p.compose("stop")
 	if out, err := p.run("restore", "--yes", "--overwrite"); err != nil {
 		t.Fatalf("restore --overwrite: %v\n%s", err, out)
 	}
@@ -414,8 +421,8 @@ func TestDockerRestoreLeavesPopulatedBindDirectoryAlone(t *testing.T) {
 				p.compose("create")
 			}
 			out, err := p.run("restore", "--yes")
-			if err != nil {
-				t.Fatalf("restore: %v\n%s", err, out)
+			if want := map[bool]int{true: 3}[existing]; exitCode(err) != want { // 3: live files were kept
+				t.Fatalf("restore: exit %d, want %d\n%s", exitCode(err), want, out)
 			}
 			for name, content := range precious {
 				if b, err := os.ReadFile(filepath.Join(live, name)); err != nil || string(b) != content {
@@ -443,5 +450,72 @@ func TestDockerRestoreLeavesPopulatedBindDirectoryAlone(t *testing.T) {
 				t.Fatalf("restore output:\n%s", out)
 			}
 		})
+	}
+}
+
+// The containers of this host must get the restored volume, not one that looks like it.
+func TestDockerContainersMustSeeTheRestoredData(t *testing.T) {
+	for _, tc := range []struct{ name, old, new, want string }{
+		{"other volume name", "  data:\n", "  data:\n    name: %s_other\n", "_other"},
+		{"tmpfs hides the files", "    pull_policy: never\n", "    pull_policy: never\n    tmpfs: [/data/uploads]\n", "tmpfs at /data/uploads"},
+		{"other subpath", `volumes: ["data:/data",`, `volumes: [{type: volume, source: data, target: /data, volume: {subpath: uploads}},`, "subpath"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newDockerProject(t)
+			p.change()
+			want := p.volumes(p.dataVolume())
+			if out, err := p.run("backup"); err != nil {
+				t.Fatalf("backup: %s", out)
+			}
+			p.compose("down", "-v")
+			t.Cleanup(func() { exec.Command("docker", "volume", "rm", "-f", p.name+"_other").Run() })
+			p.edit(filepath.Join(p.dir, "compose.yaml"), func(s string) string {
+				if !strings.Contains(s, tc.old) {
+					t.Fatalf("%q is not in the compose file", tc.old)
+				}
+				return strings.Replace(s, tc.old, strings.ReplaceAll(tc.new, "%s", p.name), 1)
+			})
+			out, err := p.run("restore", "--yes")
+			if exitCode(err) != 1 || !strings.Contains(out, "container "+p.container) || !strings.Contains(out, tc.want) {
+				t.Fatalf("exit %d, want 1 and %q\n%s", exitCode(err), tc.want, out)
+			}
+			if state := p.docker("inspect", "-f", "{{.State.Status}}", p.container); state != "created" {
+				t.Errorf("the container is %s", state)
+			}
+			p.equal("the restored volume", p.volumes(p.dataVolume()), want)
+		})
+	}
+}
+
+// Files that disappear between two runs come back, those that somebody changed stay.
+func TestDockerResumeCompletesVolumes(t *testing.T) {
+	p := newDockerProject(t)
+	p.change()
+	if out, err := p.run("backup"); err != nil {
+		t.Fatalf("backup: %s", out)
+	}
+	p.destroy()
+	archives, err := filepath.Glob(p.remote + "/gokupper/sets/*/recovery/cfg-*.tar.gz")
+	if err != nil || len(archives) != 1 {
+		t.Fatalf("%v, %v", archives, err)
+	}
+	good, err := os.ReadFile(archives[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.edit(archives[0], func(s string) string { return s[:len(s)/2] + "\x00\x01" + s[len(s)/2+2:] }) // fails last
+	if out, err := p.run("restore", "--yes"); exitCode(err) != 1 {
+		t.Fatalf("restore: exit %d\n%s", exitCode(err), out)
+	}
+	if err := os.WriteFile(archives[0], good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.inContainer("rm -r /data/uploads; echo later > /data/settings.ini; echo later > /anon/note")
+	out, err := p.run("restore", "--yes", "--resume")
+	if exitCode(err) != 3 {
+		t.Fatalf("resume: exit %d, want 3\n%s", exitCode(err), out)
+	}
+	if got := p.inContainer("cat /data/uploads/photo /data/settings.ini /anon/note"); got != "photo\nlater\nlater" {
+		t.Errorf("the container sees %q\n%s", got, out)
 	}
 }

@@ -1,6 +1,7 @@
 package restore
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -25,10 +27,10 @@ import (
 // anything to get rid of them. So named volumes are created with their recorded labels and options
 // and filled BEFORE `compose create`; Docker then has nothing to copy.
 //
-// An anonymous volume only comes into being with its container. Right after `compose create`, the
-// restore records a fingerprint of the image files in it (restoreState.Seeded). As long as the
-// fingerprint matches, nobody has touched the volume and the backup may be extracted over these
-// files. Otherwise they count as existing data. Nothing is ever removed from a volume.
+// An anonymous volume only comes into being with its container. The image files in it may be replaced
+// only when this restore made the volume and nobody has used it since: no container that mounts it
+// was ever started, and it still is exactly what was recorded right after `compose create`
+// (restoreState.Seeded). Everything else counts as existing data. Nothing is removed from a volume.
 
 var volumeNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
@@ -41,7 +43,6 @@ const (
 type hostVolume struct {
 	name    string
 	dir     string // directory with its files
-	bind    bool   // dir is a host directory that the volume only refers to
 	options map[string]string
 	id      string // differs after the volume was removed and created again
 }
@@ -95,7 +96,6 @@ func (e *Engine) inspectVolume(ctx context.Context, name string) (*hostVolume, e
 		if v.dir, err = filepath.EvalSymlinks(device); err != nil {
 			return unusable(err)
 		}
-		v.bind = true
 	} else if t := v.options["type"]; t != "" {
 		return nil, fmt.Errorf("volume %s is a %s mount on this host and cannot be filled before a container uses it", name, t)
 	}
@@ -170,47 +170,154 @@ func (e *Engine) createExternalVolumes(ctx context.Context, projects map[string]
 	return nil
 }
 
-// anonymousNow finds the volume that took the place of a backed-up anonymous volume: Docker names
-// it anew with every container, so it is looked up through the container and the path it was
-// mounted at. It returns "" when no Compose container used the volume. If one did, but the new
-// volume cannot be determined, that is an error: under its old name nobody would see the data.
-func (e *Engine) anonymousNow(ctx context.Context, name string) (string, error) {
+// hostContainer inspects a container by name, or returns nil when this host does not have it.
+func (e *Engine) hostContainer(ctx context.Context, name string) (*dockerx.Container, error) {
 	out, err := e.D.Run(ctx, "ps", "-a", "--format", "{{.Names}}")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	present := strings.FieldsFunc(string(out), func(r rune) bool { return r == '\n' || r == ',' })
+	if !slices.Contains(present, name) {
+		return nil, nil
+	}
+	if out, err = e.D.Run(ctx, "inspect", name); err != nil {
+		return nil, fmt.Errorf("cannot determine the volumes of container %s: %w", name, err)
+	}
+	cs, err := dockerx.ParseContainers(ctx, out, nil)
+	if err != nil || len(cs) != 1 {
+		return nil, fmt.Errorf("cannot determine the volumes of container %s: unexpected docker inspect output", name)
+	}
+	return &cs[0], nil
+}
+
+// anonymousNow finds the volume that took the place of a backed-up anonymous volume: Docker names
+// it anew with every container, so it is looked up through the container and the path it was
+// mounted at. It returns "" when Compose does not bring back a container with the volume: none had it,
+// or only one that was already stopped (`docker compose run`, a removed service). Otherwise a volume
+// that cannot be determined is an error: under its old name nobody would see the data.
+func (e *Engine) anonymousNow(ctx context.Context, name string) (string, error) {
 	var failures []error
 	for _, c := range e.conts {
 		for _, m := range c.Mounts {
 			if m.Type != "volume" || m.Name != name {
 				continue
 			}
-			if !slices.Contains(present, c.Name) {
-				if c.ComposeProject != "" {
-					failures = append(failures, fmt.Errorf("container %s, which gets a new anonymous volume at %s, does not exist on this host; create it first", c.Name, m.Destination))
-				}
-				continue
-			}
-			out, err := e.D.Run(ctx, "inspect", c.Name)
+			now, err := e.hostContainer(ctx, c.Name)
 			if err != nil {
-				return "", fmt.Errorf("cannot determine the anonymous volume of container %s: %w", c.Name, err)
+				return "", err
 			}
-			cs, err := dockerx.ParseContainers(ctx, out, nil)
-			if err != nil || len(cs) != 1 {
-				return "", fmt.Errorf("cannot determine the anonymous volume of container %s: unexpected docker inspect output", c.Name)
-			}
-			for _, now := range cs[0].Mounts {
-				if now.Type == "volume" && now.Destination == m.Destination && now.Name != "" {
-					return now.Name, nil
+			if now != nil {
+				if is, ok := volumeMounts(now)[path.Clean(m.Destination)]; ok {
+					return is.volume, nil
 				}
 			}
-			if c.ComposeProject != "" {
-				failures = append(failures, fmt.Errorf("container %s has no volume at %s on this host, where the backup has anonymous volume %s", c.Name, m.Destination, name))
+			if c.ComposeProject != "" && (now != nil || c.Running) {
+				failures = append(failures, fmt.Errorf("container %s has no volume at %s on this host, where anonymous volume %s belongs; create it first", c.Name, m.Destination, name))
 			}
 		}
 	}
 	return "", errors.Join(failures...)
+}
+
+// volumeMount is what a container sees at the destination of a volume.
+type volumeMount struct {
+	volume, subpath string
+	hiding          []string // mounts below the destination, which cover files of the volume
+}
+
+// volumeMounts returns the volumes of a container by destination.
+func volumeMounts(c *dockerx.Container) map[string]volumeMount {
+	var raw struct {
+		HostConfig struct {
+			Mounts []struct {
+				Target        string
+				VolumeOptions struct{ Subpath string }
+			}
+			Tmpfs map[string]string
+		}
+	}
+	_ = json.Unmarshal(c.Raw, &raw) // ParseContainers has decoded the same document
+	kinds := map[string]string{}
+	for dest := range raw.HostConfig.Tmpfs {
+		kinds[path.Clean(dest)] = "tmpfs"
+	}
+	for _, m := range c.Mounts {
+		kinds[path.Clean(m.Destination)] = m.Type
+	}
+	out := map[string]volumeMount{}
+	for _, m := range c.Mounts {
+		if m.Type != "volume" || m.Name == "" {
+			continue
+		}
+		dest := path.Clean(m.Destination)
+		vm := volumeMount{volume: m.Name}
+		for _, o := range raw.HostConfig.Mounts {
+			if path.Clean(o.Target) == dest {
+				vm.subpath = strings.Trim(path.Clean("/"+o.VolumeOptions.Subpath), "/")
+			}
+		}
+		for _, other := range slices.Sorted(maps.Keys(kinds)) {
+			if other != dest && isBelow(dest, other) {
+				vm.hiding = append(vm.hiding, kinds[other]+" at "+other)
+			}
+		}
+		out[dest] = vm
+	}
+	return out
+}
+
+// verifyMounts compares, before anything starts, what the containers see with what they saw when
+// the backup was made. A container that this host does not have cannot see anything wrong.
+func (e *Engine) verifyMounts(ctx context.Context) error {
+	restored := map[string]bool{}
+	for _, r := range e.man.Results {
+		if r.Archive != nil && (r.Source.Kind == model.KindVolume || inVolume(r.Source)) {
+			restored[r.Source.Volume] = true
+		}
+	}
+	expected := map[string]string{} // anonymous volume in the backup -> the one that replaces it
+	var failures []error
+	for i := range e.conts {
+		c := &e.conts[i]
+		var now map[string]volumeMount
+		then := volumeMounts(c)
+		for _, dest := range slices.Sorted(maps.Keys(then)) {
+			was := then[dest]
+			if !restored[was.volume] {
+				continue
+			}
+			if now == nil {
+				h, err := e.hostContainer(ctx, c.Name)
+				if err != nil {
+					failures = append(failures, err)
+				}
+				if h == nil {
+					break
+				}
+				now = volumeMounts(h)
+			}
+			is := now[dest]
+			want := was.volume
+			if dockerx.IsAnonymousName(want) {
+				if expected[want] == "" {
+					expected[want] = is.volume
+				}
+				want = expected[want]
+			}
+			differs := func(what, now, then string) {
+				failures = append(failures, fmt.Errorf("container %s would not see the restored data of volume %s at %s: %s is %q, but was %q in the backup; correct its compose file, or remove the container, and repeat the restore", c.Name, was.volume, dest, what, now, then))
+			}
+			switch {
+			case is.volume == "" || is.volume != want:
+				differs("the volume", is.volume, cmp.Or(want, was.volume))
+			case is.subpath != was.subpath:
+				differs("the subpath", is.subpath, was.subpath)
+			case !slices.Equal(is.hiding, was.hiding):
+				differs("the list of mounts below it", strings.Join(is.hiding, ", "), strings.Join(was.hiding, ", "))
+			}
+		}
+	}
+	return errors.Join(failures...)
 }
 
 // locateVolume returns the existing volume that s belongs to, or nil.
@@ -264,7 +371,7 @@ func (e *Engine) volumeForRestore(ctx context.Context, s model.Source) (*hostVol
 		if v.name != s.Volume {
 			e.pf("  anonymous volume %s is now %s\n", s.Volume, v.name)
 		} else if users := e.volumeUsers(s.Volume); users != "" {
-			e.manualOnce(fmt.Sprintf("the data of anonymous volume %s is restored, but its container was not created by Docker Compose; attach the volume by name when you recreate it (%s)", s.Volume, users))
+			e.manualOnce(fmt.Sprintf("the data of anonymous volume %s is restored, but Docker Compose does not recreate its container; attach the volume by name when you recreate it (%s)", s.Volume, users))
 		}
 	}
 	return v, nil
@@ -320,49 +427,58 @@ func (e *Engine) observeVolumes(ctx context.Context) (*volumesBefore, error) {
 	return b, nil
 }
 
-// checkVolumes runs right after `compose create`, before any container starts. It proves that
-// compose has kept the restored volumes, reports image files in volumes that are empty in the
-// backup, and records the fingerprints of new anonymous volumes.
+// recordNewVolumes runs right after `compose create` of each project. It records what Docker has put
+// into the anonymous volumes that did not exist before.
+func (e *Engine) recordNewVolumes(ctx context.Context, before *volumesBefore) error {
+	for _, r := range e.man.Results {
+		s := r.Source
+		if r.Archive == nil || !e.inAnonymousVolume(s) {
+			continue
+		}
+		name, err := e.anonymousNow(ctx, s.Volume)
+		if err != nil || name == "" || before.existing[name] || !dockerx.IsAnonymousName(name) || e.seeded[name] != "" {
+			continue // the phase that restores the volume reports the error
+		}
+		v, err := e.inspectVolume(ctx, name)
+		if err == nil {
+			err = e.seal(ctx, v)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return e.saveProgress()
+}
+
+// checkVolumes runs after `compose create`, before any container starts. It proves that compose has
+// kept the restored volumes and that the containers use them, and reports image files in volumes
+// that are empty in the backup.
 func (e *Engine) checkVolumes(ctx context.Context, before *volumesBefore) error {
 	var failures []error
 	for _, r := range e.man.Results {
 		s := r.Source
-		if r.Archive == nil || (s.Kind != model.KindVolume && !inVolume(s)) {
+		was := before.archived[s.ID]
+		if was == nil {
 			continue
 		}
-		if was := before.archived[s.ID]; was != nil {
-			now, err := e.inspectVolume(ctx, s.Volume)
-			if err != nil {
-				failures = append(failures, err)
-				continue
-			}
-			if now.id != was.id {
-				failures = append(failures, fmt.Errorf("docker compose replaced volume %s; its compose file configures the volume differently than the backup", s.Volume))
-				continue
-			}
-			if before.empty[s.ID] {
-				files, err := filesBelow(now.dir)
-				if err != nil {
-					failures = append(failures, err)
-				}
-				e.noteImageFiles(s.ID, now.dir, files)
-			}
-			continue
-		}
-		name, err := e.anonymousNow(ctx, s.Volume)
-		if err != nil || name == "" || before.existing[name] || !dockerx.IsAnonymousName(name) {
-			continue // the phase that restores the volume reports the error
-		}
-		v, err := e.inspectVolume(ctx, name)
+		now, err := e.inspectVolume(ctx, s.Volume)
 		if err != nil {
 			failures = append(failures, err)
 			continue
 		}
-		if err := e.seal(v); err != nil {
-			failures = append(failures, err)
+		if now.id != was.id {
+			failures = append(failures, fmt.Errorf("docker compose replaced volume %s; its compose file configures the volume differently than the backup", s.Volume))
+			continue
+		}
+		if before.empty[s.ID] {
+			files, err := filesBelow(now.dir)
+			if err != nil {
+				failures = append(failures, err)
+			}
+			e.noteImageFiles(s.ID, now.dir, files)
 		}
 	}
-	return errors.Join(append(failures, e.saveProgress())...)
+	return errors.Join(append(failures, e.verifyMounts(ctx))...)
 }
 
 // reportComposeDifferences warns when the compose file on this host wants a restored volume
@@ -402,13 +518,31 @@ func (e *Engine) reportComposeDifferences(ctx context.Context, project string, c
 	}
 }
 
-// ---- fingerprints of anonymous volumes ----
+// ---- anonymous volumes that belong to this restore ----
 
-// fingerprint changes whenever anything below dir is created, changed, replaced or removed: the
-// kernel updates ctime on every change and no program can set it.
-func fingerprint(dir string) (string, error) {
+// neverStarted reports whether no container that mounts the volume was ever started. A container
+// that is running can change files unnoticed (mmap), so a fingerprint alone proves nothing.
+func (e *Engine) neverStarted(ctx context.Context, volume string) bool {
+	out, err := e.D.Run(ctx, "ps", "-aq", "--no-trunc", "--filter", "volume="+volume)
+	ids := strings.Fields(string(out))
+	if err != nil || len(ids) == 0 {
+		return false
+	}
+	out, err = e.D.Run(ctx, append([]string{"inspect", "-f", "{{.State.StartedAt}}"}, ids...)...)
+	started := strings.Fields(string(out))
+	return err == nil && len(started) == len(ids) && !slices.ContainsFunc(started, func(t string) bool { return !strings.HasPrefix(t, "0001-01-01T00:00:00") })
+}
+
+// fingerprint identifies a volume of this Docker daemon together with everything in it. It covers
+// what the containers of the moment cannot tell: one that has run, written and been removed.
+func (e *Engine) fingerprint(ctx context.Context, v *hostVolume) (string, error) {
+	daemon, err := e.D.Run(ctx, "info", "-f", "{{.ID}}")
+	if err != nil {
+		return "", err
+	}
 	h := sha256.New()
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	fmt.Fprintf(h, "%s\n%s\n", strings.TrimSpace(string(daemon)), v.id)
+	err = filepath.WalkDir(v.dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -427,8 +561,12 @@ func fingerprint(dir string) (string, error) {
 }
 
 // seal records that everything in v comes from its image or from this restore.
-func (e *Engine) seal(v *hostVolume) error {
-	sum, err := fingerprint(v.dir)
+func (e *Engine) seal(ctx context.Context, v *hostVolume) error {
+	delete(e.seeded, v.name)
+	if !e.neverStarted(ctx, v.name) {
+		return nil
+	}
+	sum, err := e.fingerprint(ctx, v)
 	if err != nil {
 		return fmt.Errorf("volume %s: %w", v.name, err)
 	}
@@ -436,14 +574,14 @@ func (e *Engine) seal(v *hostVolume) error {
 	return nil
 }
 
-// untouched reports whether nobody but Docker and this restore has written to v.
-func (e *Engine) untouched(v *hostVolume) (bool, error) {
+// untouched reports whether nobody but Docker and this restore can have written to v.
+func (e *Engine) untouched(ctx context.Context, v *hostVolume) (bool, error) {
 	want := e.seeded[v.name]
 	if want == "" {
 		return false, nil
 	}
-	sum, err := fingerprint(v.dir)
-	return sum == want, err
+	sum, err := e.fingerprint(ctx, v)
+	return err == nil && sum == want && e.neverStarted(ctx, v.name), err
 }
 
 // ---- files ----
@@ -494,98 +632,4 @@ func symlinkAbove(dir, rel string) string {
 		}
 	}
 	return ""
-}
-
-// ---- is the data of a finished source still there? ----
-
-// place identifies where the data of s lives on this host: the volume, or the volumes of its
-// database container. "" means that this cannot be determined.
-func (e *Engine) place(ctx context.Context, s model.Source) string {
-	switch {
-	case s.Kind == model.KindVolume || (inVolume(s) && !e.opts.FilesOnly):
-		if v, err := e.locateVolume(ctx, s); err == nil && v != nil {
-			return v.id
-		}
-	case model.IsDatabase(s.Kind):
-		out, err := e.D.Run(ctx, "inspect", s.Container)
-		if err != nil {
-			return ""
-		}
-		cs, err := dockerx.ParseContainers(ctx, out, nil)
-		if err != nil || len(cs) != 1 {
-			return ""
-		}
-		var ids []string
-		for _, m := range cs[0].Mounts {
-			if m.Type == "volume" {
-				created, err := e.D.Run(ctx, "volume", "inspect", "-f", "{{.CreatedAt}}", m.Name)
-				if err != nil {
-					return ""
-				}
-				ids = append(ids, m.Name+" "+strings.TrimSpace(string(created)))
-			} else if st, err := os.Stat(m.Source); err == nil && st.IsDir() {
-				if sys, ok := st.Sys().(*syscall.Stat_t); ok {
-					ids = append(ids, fmt.Sprintf("%s %d:%d", m.Source, sys.Dev, sys.Ino))
-				}
-			}
-		}
-		if len(ids) == 0 {
-			return "container " + cs[0].ID // the data is in its writable layer
-		}
-		slices.Sort(ids)
-		return strings.Join(ids, ", ")
-	}
-	return ""
-}
-
-// stillRestored checks a source that an earlier run has finished. The operator may have recreated a
-// volume or removed a directory since; --resume must not count such a source as restored.
-func (e *Engine) stillRestored(ctx context.Context, r model.SourceResult) bool {
-	s := r.Source
-	exists := func(p string) bool {
-		_, err := os.Lstat(filepath.Join(e.opts.Root, p))
-		return err == nil
-	}
-	switch {
-	case s.Kind == model.KindVolume || (inVolume(s) && !e.opts.FilesOnly):
-		v, err := e.locateVolume(ctx, s)
-		if err != nil || v == nil || v.id != e.places[s.ID] {
-			return false
-		}
-		if s.Kind == model.KindVolume {
-			empty, err := isEmptyDir(v.dir)
-			return err == nil && !empty // extracting an empty archive again costs nothing
-		}
-		root, err := os.OpenRoot(v.dir)
-		if err != nil {
-			return false
-		}
-		defer root.Close()
-		_, err = root.Lstat(strings.TrimPrefix(s.Meta["volume_relpath"], "/"))
-		return err == nil
-	case model.IsDatabase(s.Kind):
-		now := e.place(ctx, s)
-		return now != "" && now == e.places[s.ID]
-	case s.Kind == model.KindProject || s.Kind == model.KindBind || s.Kind == model.KindSQLite:
-		return exists(s.Path)
-	case s.Kind == model.KindFiles:
-		return !slices.ContainsFunc(s.Files, func(f string) bool { return !exists(f) })
-	}
-	return true
-}
-
-// recheckDone forgets sources finished by an earlier run whose data is gone, so that they are restored again.
-func (e *Engine) recheckDone(ctx context.Context, rs []model.SourceResult) {
-	for _, r := range rs {
-		id := r.Source.ID
-		if e.unverified[id] {
-			delete(e.unverified, id)
-			if e.stillRestored(ctx, r) {
-				continue
-			}
-			e.pf("  %s changed on this host after it was restored; restoring it again\n", id)
-			delete(e.done, id)
-			delete(e.places, id)
-		}
-	}
 }

@@ -21,9 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **`restore` exits 3** when nothing failed but the set has no archive of some
-  sources, for example a volume on NFS. It used to exit 0 without a word.
-  `last_restore_result` is `incomplete` in that case.
+- **`restore` exits 3** when nothing failed but requested data is not on the host: the
+  set has no archive of a source, for example a volume on NFS, or a volume or SQLite
+  database kept different data because `--overwrite` was not given. It used to exit 0
+  without a word. `last_restore_result` is `incomplete` in that case.
+- `--resume` downloads finished files, volumes and SQLite databases again and compares
+  them with the host. It adds what is missing and never replaces what was changed.
+- `--overwrite` refuses to replace a SQLite database in a volume that a running
+  container uses. Stop the container first.
 - A failed source now ends the restore after its phase, as documented. Volumes and
   SQLite databases used to be restored even after the files phase had failed.
 
@@ -39,8 +44,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its mount point, where the container could not see it.
 - Volumes are created before `compose create` with the labels and options they had.
   External volumes used to be missing, which made Compose fail.
-- `--resume` skipped a volume or database that had been recreated since the
-  interruption, and reported it as restored.
+- `--resume` skipped sources whose files, volume or database had been lost since the
+  interruption, and reported them as restored.
+- Containers could start with other data than the restored one, because the compose file
+  of the host names a different volume, subpath or a mount that covers it. The restore now
+  compares the mounts before it starts anything.
+- A SQLite database was called identical although a write-ahead log next to it held more
+  transactions.
+- A hard link in an archive was created with the content of an existing file that had
+  been kept.
+- A failed `tar` could be retried with `--resume` although it had already written files.
+- A second restore replaced `config.json.restored` and `restored-systemd` of the first.
+  Later ones now get a number.
 - A symlink inside a volume could lead the restore to write outside of it.
 - A leftover `-wal`, `-shm` or `-journal` file next to a missing SQLite database was
   deleted without `--overwrite`. The restore now stops and names it.

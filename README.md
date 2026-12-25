@@ -216,8 +216,10 @@ Disaster recovery from the newest valid complete set by default.
 - `--source ID` restores only one source (files only for that source).
 - `--dry-run` shows the phase plan and what would be written without creating
   local `state/`, `logs/`, or `tmp/` directories.
-- `--resume` continues an interrupted restore, skipping sources already done. A source
-  whose volume was recreated or whose files were removed since is restored again.
+- `--resume` continues an interrupted restore. Images and imported databases are not
+  repeated, unless a database is gone. Files, volumes and SQLite databases that were
+  already done are downloaded and compared once more: missing files are added, files
+  that were changed since stay and are listed as `KEPT`, also with `--overwrite`.
   If an extraction, SQLite replacement, or database import was interrupted
   mid-flight, `--resume` refuses to proceed silently until you inspect and pass
   `--overwrite`.
@@ -242,10 +244,11 @@ Every restore, also with `--yes` or `--resume`, prints its plan first and ends w
 what did not reach the host:
 
 - `NOT RESTORED`: a source without an archive in this set (its backup failed, or it
-  could not be backed up, for example a volume on NFS), or one that failed or was
-  not attempted in this run, with the reason.
-- `KEPT`: existing files or SQLite databases that differ from the backup and were
-  kept because `--overwrite` was not given. Identical files are not listed.
+  could not be backed up, for example a volume on NFS), one that failed or was not
+  attempted in this run, or a hard link to a file that was kept, with the reason.
+- `KEPT`: existing files or SQLite databases that differ from the backup and were not
+  replaced. Identical files are not listed. A SQLite database with a `-wal` or
+  `-journal` file that holds transactions counts as different.
 
 The same information goes to `<home>/state/last-restore.json` (mode `0600`, because
 it names sources and paths), together with failures and manual actions.
@@ -254,8 +257,8 @@ Exit codes for `restore`:
 
 | Code | Meaning |
 | ---- | ------- |
-| 0 | Everything that was asked for is restored; `KEPT` files are listed but are not an error |
-| 3 | Nothing failed, but the set has no archive of some sources that were asked for |
+| 0 | Everything that was asked for is restored. `KEPT` files of projects, bind mounts and system configuration are listed, but are not an error |
+| 3 | Nothing failed, but requested data is not on this host: `NOT RESTORED` sources, or `KEPT` data in volumes and SQLite databases |
 | 1 | Something failed or was refused; continue with `--resume` after fixing it |
 
 Sources that the backup configuration excludes, or that `--source` and `--files-only`
@@ -268,12 +271,17 @@ containers. A volume that did not exist or was empty ends up with exactly the co
 of the backup. A volume that already held files keeps them (`KEPT`) unless
 `--overwrite` is given. A restore never deletes files from a volume; only
 `--overwrite` replaces files, and with a SQLite database also its `-wal`, `-shm` and
-`-journal` files.
+`-journal` files. It refuses that while a running container uses the volume.
 
 - An anonymous volume exists only once its container does. Its image files are replaced
-  by the backed-up versions as long as nobody has used the volume. Files that only the
-  image has stay and are listed as `NOT IN THE BACKUP`. The same applies to a volume
-  that is empty in the backup.
+  by the backed-up versions only if this restore, or the interrupted one it continues,
+  made the volume and no container with it was ever started. Otherwise they are `KEPT`.
+  Files that only the image has stay and are listed as `NOT IN THE BACKUP`. The same
+  applies to a volume that is empty in the backup.
+- Before anything starts, the mounts of every container are compared with the backup:
+  volume, subpath and the mounts below it. If a container would not see the restored
+  data, for example because the compose file now names another volume, the restore stops
+  and names the container, the path and both volumes.
 - If the compose file on the host configures a volume differently than the backup, the
   volume is restored as it was backed up, a directory named only in that file is not
   touched, and a warning tells you where the data is. Correct the compose file before

@@ -273,12 +273,19 @@ func TestRestoreReportsKeptFiles(t *testing.T) {
 	if err := os.WriteFile(file, []byte("BETA"), 0o644); err != nil { // same size
 		t.Fatal(err)
 	}
+	if out, err := w.run(args...); err != nil || !strings.Contains(out, file) {
+		t.Fatalf("keeping project files is the documented default, not a failure: %v\n%s", err, out)
+	}
 	if out, err := exec.Command("sqlite3", db, "insert into t values(4)").CombinedOutput(); err != nil {
 		t.Fatal(string(out))
 	}
+	tested := w.general()["last_restore_test_at"]
 	out, err := w.run(args...)
-	if err != nil {
-		t.Fatalf("keeping files is the default, not a failure: %v\n%s", err, out)
+	if exitCode(err) != 3 || w.report().Result != "incomplete" {
+		t.Fatalf("exit %d, want 3 because the database was kept\n%s", exitCode(err), out)
+	}
+	if now := w.general()["last_restore_test_at"]; now != tested {
+		t.Errorf("a rehearsal that kept existing data counts as a restore test: %v, %v", tested, now)
 	}
 	kept := map[string]bool{}
 	for _, k := range w.report().Kept {
