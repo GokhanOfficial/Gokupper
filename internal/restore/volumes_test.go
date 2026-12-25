@@ -1,6 +1,8 @@
 package restore
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,7 +15,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"gokupper/internal/config"
 	"gokupper/internal/dockerx"
@@ -43,6 +47,7 @@ new() { # NAME [DEVICE]
 }
 dir() { if [ -f "$S/device/$1" ]; then cat "$S/device/$1"; else echo "$S/volumes/$1/_data"; fi; }
 fill() { d=$(dir "$1"); if [ -z "$(ls -A "$d")" ]; then cp -a "$S/$2/." "$d/"; fi; }
+case "$1" in ps) hook ps ;; esac
 case "$1 $2" in
 "volume ls") ls "$S/known" ;;
 "volume inspect")
@@ -68,7 +73,8 @@ case "$1 $2" in
 "inspect "*)
 	hook inspect
 	[ -f "$S/containers/$last" ] || { echo "no such object" >&2; exit 1; }
-	f="$S/inspect.json"; if [ -f "$S/now.json" ]; then f="$S/now.json"; fi
+	f="$S/inspect.json"
+	for n in "$S/now.json" "$S/now/$last.json"; do if [ -f "$n" ]; then f="$n"; fi; done
 	sed "s/OLD/$(cat "$S/anonymous")/" "$f" ;;
 "start "*) hook start; echo running > "$S/containers/$last" ;;
 "compose "*)
@@ -81,6 +87,9 @@ case "$1 $2" in
 			fill app_data image; fill "$a" anon-image
 			echo created > "$S/containers/app-web-1"
 		fi
+		for n in "$S"/now/*.json; do
+			c=$(basename "$n" .json); if [ -f "$n" ] && [ ! -f "$S/containers/$c" ]; then echo created > "$S/containers/$c"; fi
+		done
 		hook created ;;
 	esac ;;
 esac
@@ -539,9 +548,8 @@ func TestResumeNoticesARecreatedVolume(t *testing.T) {
 // Finding 5: the data must not end up in a volume that no container uses.
 func TestUnknownAnonymousVolumeFailsTheRestore(t *testing.T) {
 	for name, hook := range map[string]string{
-		"inspect fails":         "echo 'daemon is busy' >&2; exit 1\n",
-		"inspect is not JSON":   "echo '[]'; exit 0\n",
-		"no volume at the path": `echo '[{"Id":"c1","Name":"/app-web-1","Mounts":[]}]'; exit 0` + "\n",
+		"inspect fails":       "echo 'daemon is busy' >&2; exit 1\n",
+		"inspect is not JSON": "echo '[]'; exit 0\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := newDaemon(t)
@@ -686,8 +694,8 @@ func TestContainerMustUseTheRestoredVolume(t *testing.T) {
 		{"other volume", strings.Replace(good, "app_data", "app_other", 1), "", "app_other"},
 		{"no volume", `{"Type":"volume","Name":"OLD","Destination":"/anon"}`, "", "/data"},
 		{"other subpath", good, `"Mounts":[{"Type":"volume","Source":"app_data","Target":"/data","VolumeOptions":{"Subpath":"new"}}]`, "new"},
-		{"hidden by a bind mount", good + `,{"Type":"bind","Source":"/srv","Destination":"/data/uploads"}`, "", "/data/uploads"},
-		{"hidden by a tmpfs", good, `"Tmpfs":{"/data/cache":""}`, "/data/cache"},
+		{"hidden by a bind mount", good + `,{"Type":"bind","Source":"/srv","Destination":"/data/extra"}`, "", "/data/extra"},
+		{"hidden by a tmpfs", good, `"Tmpfs":{"/data/extra":""}`, "/data/extra"},
 		{"unchanged", good, `"Tmpfs":{"/run":""}`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -862,7 +870,7 @@ func TestStoppedLeftoverContainerDoesNotBlockTheRestore(t *testing.T) {
 	d.publishInventory(strings.TrimSuffix(web, "]")+`,{"Id":"c9","Name":"/app-run-1","State":{"Running":false},"Config":{"Image":"app","Labels":{"com.docker.compose.project":"app"}},"Mounts":[{"Type":"volume","Name":"`+leftover+`","Destination":"/anon"}]}]`, nil)
 	d.must(d.restore(Options{}))
 	d.expect(d.volume(leftover), map[string]string{"old": "user"})
-	d.says("MANUAL ACTION: the data of anonymous volume "+leftover, "app-run-1 at /anon")
+	d.says("MANUAL ACTION: the data of anonymous volume "+leftover, "app-run-1 at /anon", "MANUAL ACTION: container app-run-1")
 }
 
 // The backup of a database never is byte for byte the database itself. That is no difference.
@@ -891,4 +899,315 @@ func TestUnchangedDatabaseIsNotReportedAsKept(t *testing.T) {
 	d.must(d.restore(Options{}))
 	sql(live, "update t set a=3")
 	d.mustKeep(d.restore(Options{}))
+}
+
+// ---- third review ----
+
+// container is an entry of `docker inspect`. OLD in a mount stands for the new anonymous volume.
+func container(name string, running bool, mounts ...string) string {
+	return fmt.Sprintf(`{"Id":"%s-id","Name":"/%s","State":{"Running":%v},"Config":{"Image":"app","Labels":{"com.docker.compose.project":"app"}},"Mounts":[%s]}`, name, name, running, strings.Join(mounts, ","))
+}
+
+func volumeAt(name, dest string) string {
+	return fmt.Sprintf(`{"Type":"volume","Name":"%s","Destination":"%s"}`, name, dest)
+}
+
+func bindAt(source, dest string) string {
+	return fmt.Sprintf(`{"Type":"bind","Source":"%s","Destination":"%s"}`, source, dest)
+}
+
+// now makes `compose create` bring up a container with other mounts than in the backup.
+func (d *daemon) now(name string, mounts ...string) {
+	d.put("docker/now/"+name+".json", "["+container(name, false, mounts...)+"]")
+}
+
+func (d *daemon) refused(err error, want ...string) {
+	d.t.Helper()
+	var incomplete *IncompleteError
+	if err == nil || errors.As(err, &incomplete) {
+		d.t.Fatalf("err = %v, want a refusal\n%s", err, d.out.String())
+	}
+	for _, w := range want {
+		if !strings.Contains(err.Error(), w) {
+			d.t.Errorf("err = %v, want %q", err, w)
+		}
+	}
+}
+
+const secondAnonymous = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+// 1: two volumes of the backup must not be merged into one.
+func TestTwoVolumesNeverShareATarget(t *testing.T) {
+	two := func(t *testing.T) *daemon {
+		d := newDaemon(t)
+		d.archive("vol-3", model.Source{Kind: model.KindVolume, Volume: secondAnonymous}, tarGz(t, gzEntry{"conf", []byte("worker")}))
+		d.publishInventory("["+container("app-web-1", true, volumeAt("app_data", "/data"), volumeAt(oldAnonymous, "/anon"))+","+
+			container("app-worker-1", true, volumeAt(secondAnonymous, "/anon"))+"]", nil)
+		return d
+	}
+	t.Run("anonymous", func(t *testing.T) {
+		d := two(t)
+		d.now("app-worker-1", volumeAt("OLD", "/anon"))
+		d.refused(d.restore(Options{}), oldAnonymous, secondAnonymous)
+		d.expect(d.anonymous(), map[string]string{"conf": "image", "sample": "image"})
+	})
+	t.Run("anonymous and named", func(t *testing.T) {
+		d := two(t)
+		d.now("app-worker-1", volumeAt("app_data", "/anon"))
+		d.refused(d.restore(Options{Overwrite: true}), "app_data", secondAnonymous)
+		d.expect(d.volume("app_data"), backedUp)
+	})
+	t.Run("named volumes in one directory", func(t *testing.T) {
+		d := newDaemon(t)
+		dir := filepath.Join(d.root, "srv", "shared")
+		d.archive("vol-3", model.Source{Kind: model.KindVolume, Volume: "app_two"}, tarGz(t, gzEntry{"conf", []byte("two")}))
+		d.publish(nil)
+		d.put(dir+"/mine", "live")
+		for _, v := range []string{"app_data", "app_two"} {
+			d.put("docker/known/"+v, "earlier")
+			d.put("docker/device/"+v, dir)
+		}
+		d.refused(d.restore(Options{Overwrite: true}), "app_data", "app_two", dir)
+		d.expect(dir, map[string]string{"mine": "live"})
+	})
+}
+
+// 3: the temporary copy takes a while. The hook acts as soon as it exists.
+func TestSQLiteTargetIsCheckedRightBeforeWriting(t *testing.T) {
+	whileCopying := func(action string) string {
+		return `for t in "$S"/volumes/*/_data/.gokupper-restore-*; do if [ -f "$t" ]; then ` + action + `; fi; done` + "\n"
+	}
+	for _, tc := range []struct {
+		name, volume, action string
+		opts                 Options
+		live                 string // file that has to survive
+	}{
+		{"image file changed", oldAnonymous, `echo live > "$(dirname "$t")/app.db"`, Options{}, "app.db"},
+		{"changed, --overwrite", "app_data", `echo live > "$(dirname "$t")/app.db"`, Options{Overwrite: true}, "app.db"},
+		{"log appeared, --overwrite", "app_data", `echo live > "$(dirname "$t")/app.db-wal"`, Options{Overwrite: true}, "app.db-wal"},
+		{"log appeared, no database", "app_data", `echo live > "$(dirname "$t")/app.db-wal"`, Options{}, "app.db-wal"},
+		{"container started, --overwrite", "app_data", `echo live > "$(dirname "$t")/app.db-shm"; echo running > "$S/containers/other"`, Options{Overwrite: true}, "app.db-shm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDaemon(t)
+			d.put("docker/anon-image/app.db", "image")
+			d.archive("db-1", model.Source{Kind: model.KindSQLite, Volume: tc.volume, Path: "/x/app.db", Meta: map[string]string{"volume_relpath": "/app.db"}},
+				tarGz(t, gzEntry{"meta.json", []byte(`{}`)}, gzEntry{"database.sqlite", sqliteDB(t)}))
+			d.publish(nil)
+			if tc.opts.Overwrite {
+				d.put("docker/known/app_data", "earlier")
+				d.put(d.volume("app_data")+"/app.db", "before")
+			}
+			d.put("docker/hooks/ps", whileCopying(tc.action))
+			d.refused(d.restore(tc.opts), "db-1")
+			dir := d.volume("app_data")
+			if tc.volume == oldAnonymous {
+				dir = d.anonymous()
+			}
+			if b, _ := os.ReadFile(filepath.Join(dir, tc.live)); string(b) != "live\n" {
+				t.Errorf("%s = %q\n%s", tc.live, b, d.out.String())
+			}
+		})
+	}
+}
+
+// 4: restored files are of no use to a container that looks somewhere else.
+func TestBindMountsMustUseTheRestoredSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, dest string
+		now        func(project string) []string
+		want       bool // refusal
+	}{
+		{"other source", "/app", func(p string) []string { return []string{bindAt(p+"-new", "/app")} }, true},
+		{"other source below a volume", "/data/up", func(p string) []string { return []string{bindAt(p+"-new", "/data/up")} }, true},
+		{"mount removed", "/app", func(p string) []string { return nil }, true},
+		{"same directory through a link", "/app", func(p string) []string { return []string{bindAt(p+"-link", "/app")} }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDaemon(t)
+			project := filepath.Join(d.root, "srv", "project")
+			d.archive("proj-1", model.Source{Kind: model.KindProject, Path: project}, tarGz(t, gzEntry{strings.TrimPrefix(project, "/") + "/a", []byte("user")}))
+			d.put(project+"-new/x", "")
+			os.Symlink(project, project+"-link")
+			others := []string{volumeAt("app_data", "/data"), volumeAt(oldAnonymous, "/anon")}
+			d.publishInventory("["+container("app-web-1", true, append(others, bindAt(project, tc.dest), bindAt("/var/run/docker.sock", "/sock"))...)+"]", nil)
+			d.now("app-web-1", append([]string{volumeAt("app_data", "/data"), volumeAt("OLD", "/anon")}, tc.now(project)...)...)
+			err := d.restore(Options{})
+			if !tc.want {
+				d.must(err)
+				return
+			}
+			d.refused(err, "container app-web-1", project, tc.dest)
+			if log, _ := os.ReadFile(filepath.Join(d.state, "log")); strings.Contains(string(log), "\nstart ") {
+				t.Errorf("a container was started:\n%s", log)
+			}
+		})
+	}
+}
+
+// 4, 10: an inactive profile or a finished `compose run`. The rest is restored and started.
+func TestContainerThatDoesNotComeBackIsNamed(t *testing.T) {
+	d := newDaemon(t)
+	d.archive("vol-3", model.Source{Kind: model.KindVolume, Volume: secondAnonymous}, tarGz(t, gzEntry{"old", []byte("user")}))
+	d.publishInventory("["+container("app-web-1", true, volumeAt("app_data", "/data"), volumeAt(oldAnonymous, "/anon"))+","+
+		container("app-job-1", true, volumeAt(secondAnonymous, "/anon"), volumeAt("app_data", "/data"))+"]", nil)
+	d.mustKeep(d.restore(Options{}))
+	d.expect(d.volume(secondAnonymous), map[string]string{"old": "user"})
+	d.says("NOT RESTORED: container app-job-1", "MANUAL ACTION: the data of anonymous volume "+secondAnonymous, "[start] app-web-1 healthy")
+	if m := d.report().Missing; len(m) != 1 || m[0].Name != "app-job-1" {
+		t.Errorf("missing = %+v", m)
+	}
+}
+
+// 10: a newer image no longer declares the VOLUME.
+func TestRemovedImageVolumeKeepsItsDataAside(t *testing.T) {
+	d := newDaemon(t)
+	d.now("app-web-1", volumeAt("app_data", "/data"))
+	d.must(d.restore(Options{}))
+	d.expect(d.volume(oldAnonymous), backedUp)
+	d.says("MANUAL ACTION: the data of anonymous volume "+oldAnonymous, "app-web-1 at /anon")
+}
+
+// 9: a new mount in a place where the backup has nothing.
+func TestMountThatHidesNothingIsOnlyNoted(t *testing.T) {
+	d := newDaemon(t)
+	d.now("app-web-1", volumeAt("app_data", "/data"), volumeAt("OLD", "/anon"), `{"Type":"tmpfs","Destination":"/data/cache"}`)
+	d.must(d.restore(Options{}))
+	d.says("WARNING: container app-web-1", "/data/cache")
+}
+
+// 5: with counters that disagree, SQLite takes the size of the file for the number of pages.
+func TestSameDatabaseComparesTheValidityOfTheHeader(t *testing.T) {
+	dir := t.TempDir()
+	db := sqliteDB(t)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	compare := func(change func(b []byte)) bool {
+		b := []byte(string(db))
+		change(b)
+		os.WriteFile(filepath.Join(dir, "a"), b, 0o600)
+		os.WriteFile(filepath.Join(dir, "b"), db, 0o600)
+		return sameDatabase(root, "a", filepath.Join(dir, "b"))
+	}
+	if !compare(func(b []byte) { b[27]++; b[95]++ }) {
+		t.Error("another number of writes is no difference")
+	}
+	if compare(func(b []byte) { b[27]++ }) {
+		t.Error("only one database has a valid page count")
+	}
+	if compare(func(b []byte) { b[31]++ }) {
+		t.Error("different page counts")
+	}
+}
+
+type hookReader struct {
+	io.Reader
+	hook func()
+}
+
+func (r *hookReader) Read(p []byte) (int, error) { r.hook(); return r.Reader.Read(p) }
+
+// 6: a file that changes while it is compared is not the backed-up version.
+func TestComparisonNoticesAChangingFile(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "f")
+	data := bytes.Repeat([]byte("x"), 200<<10)
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond) // file times advance with the clock tick of the kernel
+	reads := 0
+	content := &hookReader{bytes.NewReader(data), func() {
+		if reads++; reads == 3 { // the first blocks have been compared already
+			f, _ := os.OpenFile(p, os.O_WRONLY, 0)
+			f.WriteAt([]byte("LIVE"), 0)
+			f.Close()
+		}
+	}}
+	if _, same := compareMember(dir, "f", &tar.Header{Typeflag: tar.TypeReg, Size: int64(len(data))}, content); same {
+		t.Error("the changed file is reported as identical")
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Symlink(p, filepath.Join(dir, "link"))
+	for _, name := range []string{"fifo", "link"} {
+		done := make(chan bool, 1)
+		go func() {
+			done <- sameAsOpened(func() (*os.File, error) { return openNoFollow(filepath.Join(dir, name)) }, bytes.NewReader(data))
+		}()
+		select {
+		case same := <-done:
+			if same {
+				t.Errorf("%s was compared like a file", name)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("opening the %s blocks", name)
+		}
+	}
+}
+
+// 7: tar replaces a link that leads nowhere by the directory from the archive.
+func TestOverwriteReplacesABrokenLink(t *testing.T) {
+	d := newDaemon(t)
+	project := filepath.Join(d.root, "srv", "project")
+	src := t.TempDir()
+	for _, p := range []string{filepath.Join(src, project, "disk"), filepath.Join(src, "volume", "disk")} {
+		d.put(p+"/f", "user")
+		d.put(p+"/sub/g", "user")
+	}
+	pack := func(dir, name string) []byte {
+		out, err := exec.Command("tar", "-C", dir, "-cz", name).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	d.archive("proj-1", model.Source{Kind: model.KindProject, Path: project}, pack(src, strings.TrimPrefix(project, "/")))
+	d.archive("vol-1", model.Source{Kind: model.KindVolume, Volume: "app_data"}, pack(filepath.Join(src, "volume"), "."))
+	d.publish(nil)
+	d.put("docker/known/app_data", "earlier")
+	d.put(d.volume("app_data")+"/mine", "live")
+	os.MkdirAll(project, 0o755)
+	for _, dir := range []string{project, d.volume("app_data")} {
+		if err := os.Symlink("/nonexistent/disk", filepath.Join(dir, "disk")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.refused(d.restore(Options{}), "disk") // without --overwrite the link stays
+	d.must(d.restore(Options{Overwrite: true}))
+	d.expect(project, map[string]string{"disk/f": "user", "disk/sub/g": "user"})
+	d.expect(d.volume("app_data"), map[string]string{"disk/f": "user", "disk/sub/g": "user", "mine": "live"})
+}
+
+// 8: journal_mode=PERSIST leaves a journal with a zeroed header behind.
+func TestInactiveJournalIsNoDifference(t *testing.T) {
+	d := newDaemon(t)
+	live := filepath.Join(d.volume("app_data"), "app.db")
+	d.put("docker/known/app_data", "earlier")
+	d.put(live, "")
+	copied := filepath.Join(d.root, "copy.db")
+	for _, args := range [][]string{{live, "pragma journal_mode=persist; create table t(a); insert into t values(1)"}, {live, ".backup main " + copied}} {
+		if out, err := exec.Command("sqlite3", args...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	if st, err := os.Stat(live + "-journal"); err != nil || st.Size() == 0 {
+		t.Fatalf("the fixture has no journal: %v", err)
+	}
+	b, err := os.ReadFile(copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.archive("db-1", model.Source{Kind: model.KindSQLite, Volume: "app_data", Path: "/x/app.db", Meta: map[string]string{"volume_relpath": "/app.db"}},
+		tarGz(t, gzEntry{"meta.json", []byte(`{}`)}, gzEntry{"database.sqlite", b}))
+	d.publish(nil)
+	d.must(d.restore(Options{}))
+	if k := d.report().Kept; len(k) != 0 {
+		t.Errorf("kept = %+v", k)
+	}
 }

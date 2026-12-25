@@ -299,42 +299,51 @@ func (e *Engine) readyInstance(ctx context.Context, r model.SourceResult) (*dbs.
 	}
 }
 
-// forgetLostDatabases checks the dumps that an earlier run has imported. A database that is gone is
-// imported again, and with the last one of a server its accounts are.
-func (e *Engine) forgetLostDatabases(ctx context.Context, rs []model.SourceResult) error {
-	left := map[string]int{}
+// checkImportedDatabases looks at the dumps that an earlier run has imported. A database that is gone
+// is imported again. One without content proves nothing and is reported. Accounts are never applied
+// again: that would undo every password that was changed since.
+func (e *Engine) checkImportedDatabases(ctx context.Context, rs []model.SourceResult) error {
+	env := &dbs.Env{D: e.D, Cfg: e.Cfg}
 	lost := map[string]bool{}
 	for _, r := range rs {
 		s := r.Source
-		if !e.done[s.ID] || s.Kind == model.KindPostgresGlobals || s.Kind == model.KindMySQLUsers {
+		if !e.done[s.ID] || isAccounts(s) {
 			continue
 		}
 		in, err := e.readyInstance(ctx, r)
 		if err != nil {
 			return err
 		}
+		var found string
 		exists := slices.ContainsFunc(in.DBs, func(db dbs.DBInfo) bool { return db.Name == s.DBName })
-		if s.Kind == model.KindRedis { // one unnamed dataset, restored while the server is stopped
-			found, err := dbs.AdapterFor(in.Kind).Occupied(ctx, &dbs.Env{D: e.D, Cfg: e.Cfg}, in, dbs.DBInfo{})
-			if err != nil {
-				return err
-			}
-			exists = in.C.Running || found != ""
+		if s.Kind == model.KindRedis && in.C.Running {
+			exists = true
+			found, err = dbs.RedisKeyspace(ctx, env, in)
+		} else if exists || s.Kind == model.KindRedis {
+			found, err = dbs.AdapterFor(in.Kind).Occupied(ctx, env, in, dbs.DBInfo{Name: s.DBName})
+			exists = exists || found != "" || err != nil
 		}
-		if exists {
-			left[s.Container]++
-			continue
+		switch {
+		case !exists:
+			e.pf("  the restored database %s/%s is gone; restoring it again\n", s.Container, s.DBName)
+			delete(e.done, s.ID)
+			lost[s.Container] = true
+		case err != nil:
+			e.unverified[s.ID] = "not verified: it was imported by an earlier run, but its content cannot be checked: " + err.Error()
+		case found == "":
+			e.unverified[s.ID] = "not verified: it was imported by an earlier run, but it is empty now"
 		}
-		e.pf("  the restored database %s/%s is gone; restoring it again\n", s.Container, s.DBName)
-		delete(e.done, s.ID)
-		lost[s.Container] = true
 	}
 	for _, r := range rs {
-		if lost[r.Source.Container] && left[r.Source.Container] == 0 {
-			delete(e.done, r.Source.ID)
+		if s := r.Source; lost[s.Container] && isAccounts(s) && e.done[s.ID] {
+			e.manualOnce(fmt.Sprintf("the accounts of database container %s were restored by an earlier run and are not applied again, because that would undo password changes; if they are missing, run `gokupper restore --set %s --source %s --overwrite`", s.Container, e.man.SetID, s.ID))
 		}
 	}
 	return nil
+}
+
+func isAccounts(s model.Source) bool {
+	return s.Kind == model.KindPostgresGlobals || s.Kind == model.KindMySQLUsers
 }
 
 const needsOverwrite = "inspect it, then pass --overwrite to replace its data (existing files are replaced too)"
@@ -466,7 +475,7 @@ func (e *Engine) startApps(ctx context.Context, databases []model.SourceResult) 
 	}
 	var want []string
 	for _, c := range e.conts {
-		if c.Running && c.ComposeProject != "" && !dbNames[c.Name] {
+		if c.Running && c.ComposeProject != "" && !dbNames[c.Name] && !e.absent[c.Name] {
 			want = append(want, c.Name)
 		}
 	}

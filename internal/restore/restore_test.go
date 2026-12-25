@@ -1502,22 +1502,68 @@ func TestConfigRecoveryKeepsEarlierRecoveries(t *testing.T) {
 	}
 }
 
-// --resume must not trust the journal about databases that somebody dropped.
-func TestResumeForgetsDroppedDatabases(t *testing.T) {
+// --resume must not trust the journal about databases that somebody dropped. Accounts are another
+// matter: applying them once more would bring back passwords that were changed since.
+func TestResumeChecksImportedDatabases(t *testing.T) {
 	for _, tc := range []struct {
-		name, db string
-		forgets  bool
-	}{{"still there", "app", false}, {"dropped", "gone", true}} {
-		f, rs := pgFixture(t)
-		t.Setenv("FAKE_PG_OBJECTS", "7")
-		rs[1].Source.DBName = tc.db
-		f.e.man.Results = rs
-		f.e.done[rs[0].Source.ID], f.e.done[rs[1].Source.ID] = true, true
-		if err := f.e.forgetLostDatabases(context.Background(), rs); err != nil {
+		name, db, objects    string
+		forgets, notVerified bool
+	}{{"still there", "app", "7", false, false}, {"dropped", "gone", "7", true, false}, {"empty", "app", "0", false, true}, {"check fails", "app", "", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, rs := pgFixture(t)
+			t.Setenv("FAKE_PG_OBJECTS", tc.objects)
+			rs[1].Source.DBName = tc.db
+			f.e.man.Results = rs
+			f.e.unverified = map[string]string{}
+			f.e.done["globals"], f.e.done["app"] = true, true
+			if err := f.e.checkImportedDatabases(context.Background(), rs); err != nil {
+				t.Fatal(err)
+			}
+			if f.e.done["app"] == tc.forgets || (f.e.unverified["app"] != "") != tc.notVerified {
+				t.Errorf("done = %v, unverified = %v", f.e.done, f.e.unverified)
+			}
+			if !f.e.done["globals"] {
+				t.Error("the accounts would be applied again")
+			}
+			if manual := strings.Join(f.e.manual, "\n"); strings.Contains(manual, "--source globals") != tc.forgets {
+				t.Errorf("manual actions = %q", manual)
+			}
+		})
+	}
+}
+
+func TestResumeDoesNotTrustAnEmptyRedis(t *testing.T) {
+	for keyspace, notVerified := range map[string]bool{"": true, "db3:keys=2,expires=0": false} {
+		f := newFixture(t)
+		f.withTmp()
+		f.e.unverified = map[string]string{}
+		f.redisInspect()
+		b, err := os.ReadFile(os.Getenv("FAKE_DOCKER_INSPECT"))
+		if err != nil {
 			t.Fatal(err)
 		}
-		if f.e.done[rs[1].Source.ID] == tc.forgets || f.e.done[rs[0].Source.ID] == tc.forgets {
-			t.Errorf("%s: done = %v", tc.name, f.e.done)
+		var doc []map[string]any
+		if err := json.Unmarshal(b, &doc); err != nil {
+			t.Fatal(err)
+		}
+		doc[0]["State"] = map[string]any{"Running": true}
+		os.WriteFile(os.Getenv("FAKE_DOCKER_INSPECT"), mustJSON(t, doc), 0o600)
+		f.writeScript("docker", `#!/bin/sh
+case "$*" in
+inspect*) cat "$FAKE_DOCKER_INSPECT" ;;
+*"command -v"*) ;;
+*PING*) echo PONG ;;
+*keyspace*) printf '# Keyspace\n`+keyspace+`\n' ;;
+*) echo ;;
+esac
+`)
+		r := f.redisResult()
+		f.e.done[r.Source.ID] = true
+		if err := f.e.checkImportedDatabases(context.Background(), []model.SourceResult{r}); err != nil {
+			t.Fatal(err)
+		}
+		if !f.e.done[r.Source.ID] || (f.e.unverified[r.Source.ID] != "") != notVerified {
+			t.Errorf("%q: done = %v, unverified = %v", keyspace, f.e.done, f.e.unverified)
 		}
 	}
 }

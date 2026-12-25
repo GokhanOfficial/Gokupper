@@ -186,10 +186,22 @@ func (e *Engine) finish(start time.Time, srcs []model.SourceResult, failed []str
 		}
 		rep.NotAttempted = append(rep.NotAttempted, gapOf(r.Source, reason))
 	}
+	for _, c := range e.conts {
+		switch {
+		case !e.absent[c.Name]:
+		case c.Running:
+			rep.Missing = append(rep.Missing, sourceGap{ID: c.Name, Kind: "container", Name: c.Name, Reason: "docker compose did not bring it back (an inactive profile, a finished `docker compose run`, a renamed or removed service)"})
+		default:
+			e.manualOnce(fmt.Sprintf("container %s, which was stopped in the backup, does not exist on this host; create it if you need it", c.Name))
+		}
+	}
 	keptData := 0
 	for _, r := range e.man.Results {
 		if l := e.unlinked[r.Source.ID]; l.Count > 0 {
 			rep.Missing = append(rep.Missing, gapOf(r.Source, fmt.Sprintf("%d hard link(s) to files that were kept, for example %s", l.Count, l.Examples[0])))
+		}
+		if reason := e.unverified[r.Source.ID]; reason != "" {
+			rep.Missing = append(rep.Missing, gapOf(r.Source, reason))
 		}
 		if r.Archive != nil && !e.requested(r.Source) {
 			rep.NotRequested = append(rep.NotRequested, gapOf(r.Source, "not requested"))
@@ -204,6 +216,7 @@ func (e *Engine) finish(start time.Time, srcs []model.SourceResult, failed []str
 			rep.ImageFiles[r.Source.ID] = f
 		}
 	}
+	rep.ManualActions = e.manual
 	switch {
 	case len(failed) > 0:
 		rep.Result = "failed"
@@ -315,15 +328,21 @@ type comparison struct {
 }
 
 // compareArchive validates an archive and compares its members with what is at the destination.
-// check can refuse a member.
-func compareArchive(archive string, rules Rules, dest string, check func(name string) error) (*comparison, error) {
+// With replace, tar will overwrite what is there. check can refuse a member.
+func compareArchive(archive string, rules Rules, dest string, replace bool, check func(name string) error) (*comparison, error) {
 	c := &comparison{}
 	differs := map[string]bool{}
 	writable := map[string]bool{}
+	replaced := map[string]bool{} // directories that take the place of something else
 	var refused error
 	visit := func(name string, h *tar.Header, content io.Reader) {
 		if name == "." {
 			c.root = h.Name
+			return
+		}
+		if replaced[filepath.Dir(name)] {
+			replaced[name] = h.Typeflag == tar.TypeDir
+			c.missing++
 			return
 		}
 		if refused == nil && check != nil {
@@ -347,6 +366,7 @@ func compareArchive(archive string, rules Rules, dest string, check func(name st
 		case !same:
 			c.kept.add(filepath.Join(dest, name))
 			differs[name] = true
+			replaced[name] = replace && h.Typeflag == tar.TypeDir
 		}
 	}
 	if _, err := scanArchive(archive, rules, visit); err != nil {
@@ -399,12 +419,40 @@ func compareMember(root, name string, h *tar.Header, content io.Reader) (exists,
 	if !st.Mode().IsRegular() || st.Size() != h.Size {
 		return true, false
 	}
-	f, err := os.Open(path)
+	return true, sameAsOpened(func() (*os.File, error) { return openNoFollow(path) }, content)
+}
+
+// openNoFollow opens a file, but no link in its place, and does not wait for the writer of a FIFO.
+func openNoFollow(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+}
+
+func sameAsOpened(open func() (*os.File, error), content io.Reader) bool {
+	f, err := open()
 	if err != nil {
-		return true, false
+		return false
 	}
 	defer f.Close()
-	return true, sameContent(f, content)
+	return unchangedDuring(f, func() bool { return sameContent(f, content) })
+}
+
+// unchangedDuring runs a comparison of a regular file, which counts only if the file stays as it is.
+func unchangedDuring(f *os.File, compare func() bool) bool {
+	before, err := f.Stat()
+	if err != nil || !before.Mode().IsRegular() || !compare() {
+		return false
+	}
+	after, err := f.Stat()
+	return err == nil && fileState(before) == fileState(after)
+}
+
+// fileState changes with every change to a file.
+func fileState(fi fs.FileInfo) string {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%d %d %d %d.%d %d.%d", st.Mode, st.Ino, st.Size, st.Mtim.Sec, st.Mtim.Nsec, st.Ctim.Sec, st.Ctim.Nsec)
 }
 
 func sameContent(a, b io.Reader) bool {
@@ -428,28 +476,38 @@ func sameContent(a, b io.Reader) bool {
 // sameDatabase compares a SQLite database in dir, which must not have an active log, with a backup of
 // one. Every write counts in the header, and `.backup` starts from a count of its own, so the same
 // content comes with different counters: bytes 24-27 (changes) and 92-99 (their copy and the version
-// of the library). All other bytes have to match.
+// of the library). All other bytes have to match, the number of pages among them. SQLite ignores that
+// number when the two counters disagree, so both files must have it valid, or neither.
 func sameDatabase(dir *os.Root, name, backup string) bool {
-	if st, err := dir.Lstat(name); err != nil || !st.Mode().IsRegular() {
+	st, err := dir.Lstat(name)
+	if err != nil || !st.Mode().IsRegular() {
 		return false
 	}
-	a, err := dir.Open(name)
+	a, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false
 	}
 	defer a.Close()
+	if opened, err := a.Stat(); err != nil || !os.SameFile(st, opened) {
+		return false
+	}
 	b, err := os.Open(backup)
 	if err != nil {
 		return false
 	}
 	defer b.Close()
-	var headers [2][100]byte
-	for i, f := range []io.Reader{a, b} {
-		if _, err := io.ReadFull(f, headers[i][:]); err != nil {
-			return false
+	return unchangedDuring(a, func() bool {
+		var headers [2][100]byte
+		var valid [2]bool
+		for i, f := range []io.Reader{a, b} {
+			h := headers[i][:]
+			if _, err := io.ReadFull(f, h); err != nil {
+				return false
+			}
+			valid[i] = bytes.Equal(h[24:28], h[92:96])
+			clear(h[24:28])
+			clear(h[92:100])
 		}
-		clear(headers[i][24:28])
-		clear(headers[i][92:100])
-	}
-	return headers[0] == headers[1] && sameContent(a, b)
+		return headers[0] == headers[1] && valid[0] == valid[1] && sameContent(a, b)
+	})
 }

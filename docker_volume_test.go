@@ -519,3 +519,39 @@ func TestDockerResumeCompletesVolumes(t *testing.T) {
 		t.Errorf("the container sees %q\n%s", got, out)
 	}
 }
+
+// Compose names the container of a renamed service differently, and Docker gives it a new anonymous
+// volume. The restore cannot know that they belong together, but it loses nothing and says so.
+func TestDockerRestoreNamesWhatDoesNotComeBack(t *testing.T) {
+	p := newDockerProject(t)
+	p.change()
+	want := p.volumes(p.dataVolume(), p.sharedVolume())
+	anonymous := p.anonymous()
+	if out, err := p.run("backup"); err != nil {
+		t.Fatalf("backup: %s", out)
+	}
+	p.compose("down", "-v")
+	t.Cleanup(func() { exec.Command("docker", "volume", "rm", "-f", anonymous).Run() })
+	p.edit(filepath.Join(p.dir, "compose.yaml"), func(s string) string { return strings.Replace(s, "  app:\n", "  web:\n", 1) })
+	out, err := p.run("restore", "--yes")
+	if exitCode(err) != 3 || !strings.Contains(out, "NOT RESTORED: container "+p.container) || !strings.Contains(out, "MANUAL ACTION: the data of anonymous volume "+anonymous) {
+		t.Fatalf("exit %d, want 3\n%s", exitCode(err), out)
+	}
+	p.equal("the named volumes", p.volumes(p.dataVolume(), p.sharedVolume()), want)
+	if b, err := os.ReadFile(filepath.Join(p.mountpoint(anonymous), "note")); string(b) != "user note\n" {
+		t.Errorf("the anonymous volume has %q, %v", b, err)
+	}
+	p.compose("down", "-v")
+
+	// A new mount at a path that the backup does not have hides nothing.
+	p.edit(filepath.Join(p.dir, "compose.yaml"), func(s string) string {
+		return strings.Replace(s, "  web:\n", "  app:\n    tmpfs: [/data/cache]\n", 1)
+	})
+	out, err = p.run("restore", "--yes")
+	if err != nil || !strings.Contains(out, "tmpfs at /data/cache") {
+		t.Fatalf("restore: %v\n%s", err, out)
+	}
+	if got := p.inContainer("cat /data/uploads/photo /anon/note"); got != "photo\nuser note" {
+		t.Errorf("the container sees %q", got)
+	}
+}

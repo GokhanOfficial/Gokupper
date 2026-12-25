@@ -217,7 +217,9 @@ Disaster recovery from the newest valid complete set by default.
 - `--dry-run` shows the phase plan and what would be written without creating
   local `state/`, `logs/`, or `tmp/` directories.
 - `--resume` continues an interrupted restore. Images and imported databases are not
-  repeated, unless a database is gone. Files, volumes and SQLite databases that were
+  repeated, unless a database is gone. Finished accounts are never applied again, because
+  that would undo later password changes; the report names the command for it. A database
+  that exists but is empty is listed as `NOT RESTORED` with `not verified`. Files, volumes and SQLite databases that were
   already done are downloaded and compared once more: missing files are added, files
   that were changed since stay and are listed as `KEPT`, also with `--overwrite`.
   If an extraction, SQLite replacement, or database import was interrupted
@@ -245,7 +247,9 @@ what did not reach the host:
 
 - `NOT RESTORED`: a source without an archive in this set (its backup failed, or it
   could not be backed up, for example a volume on NFS), one that failed or was not
-  attempted in this run, or a hard link to a file that was kept, with the reason.
+  attempted in this run, a hard link to a file that was kept, an imported database that
+  `--resume` cannot confirm, or a container that ran at backup time and that Compose did
+  not bring back, with the reason.
 - `KEPT`: existing files or SQLite databases that differ from the backup and were not
   replaced. Identical files are not listed. A SQLite database with a `-wal` or
   `-journal` file that holds transactions counts as different.
@@ -271,7 +275,9 @@ containers. A volume that did not exist or was empty ends up with exactly the co
 of the backup. A volume that already held files keeps them (`KEPT`) unless
 `--overwrite` is given. A restore never deletes files from a volume; only
 `--overwrite` replaces files, and with a SQLite database also its `-wal`, `-shm` and
-`-journal` files. It refuses that while a running container uses the volume.
+`-journal` files. No SQLite database is written while a running container uses its
+volume, or if it changed since the restore looked at it. Two volumes of the backup that
+would end up in one volume or directory of this host stop the restore.
 
 - An anonymous volume exists only once its container does. Its image files are replaced
   by the backed-up versions only if this restore, or the interrupted one it continues,
@@ -279,15 +285,19 @@ of the backup. A volume that already held files keeps them (`KEPT`) unless
   Files that only the image has stay and are listed as `NOT IN THE BACKUP`. The same
   applies to a volume that is empty in the backup.
 - Before anything starts, the mounts of every container are compared with the backup:
-  volume, subpath and the mounts below it. If a container would not see the restored
-  data, for example because the compose file now names another volume, the restore stops
-  and names the container, the path and both volumes.
+  volume, subpath, the source of bind mounts with data in the backup, and new mounts below
+  them. If a container would not see the restored data, for example because the compose file
+  now names another volume, the restore stops and names the container, the path and both
+  volumes or directories. A new mount that covers no restored file is only a warning.
+- If nothing takes the place of an anonymous volume, because Compose does not bring the
+  container back or the image no longer declares the volume, its data is restored under
+  the old name and listed as `MANUAL ACTION`.
 - If the compose file on the host configures a volume differently than the backup, the
   volume is restored as it was backed up, a directory named only in that file is not
   touched, and a warning tells you where the data is. Correct the compose file before
   the next `docker compose up`: Compose then offers to delete and recreate the volume.
 - A symlink inside a volume is never followed. If one is in the way of a directory from
-  the backup, the restore stops and names it.
+  the backup, the restore stops and names it. `--overwrite` replaces a broken one.
 
 ### `list`, `status`, `verify`
 

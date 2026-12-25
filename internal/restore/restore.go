@@ -2,6 +2,7 @@ package restore
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"compress/gzip"
 	"context"
@@ -20,6 +21,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"gokupper/internal/backup"
@@ -76,6 +78,8 @@ type Engine struct {
 	imageFiles map[string]fileList       // source ID -> files of an image that the backup does not have
 	seeded     map[string]string         // anonymous volume made by this restore -> its fingerprint
 	unlinked   map[string]fileList       // source ID -> hard links to files that were kept
+	unverified map[string]string         // imported database -> why --resume cannot confirm it
+	absent     map[string]bool           // containers that Compose did not bring back
 	finished   map[string]bool           // sources of files that an earlier run finished, see again
 	// inventoryTried avoids repeated downloads when a single source is restored.
 	inventoryTried bool
@@ -263,6 +267,7 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 	e.initialized = map[string]bool{}
 	e.failures = map[string]string{}
 	e.kept, e.imageFiles = map[string]fileList{}, map[string]fileList{}
+	e.unverified, e.absent = map[string]string{}, map[string]bool{}
 	e.unlinked, e.seeded, e.finished = map[string]fileList{}, map[string]string{}, map[string]bool{}
 	e.inventoryTried = false
 	if e.opts.Root == "" {
@@ -442,6 +447,9 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 		// 11. images
 		do("images", byKind(model.KindImage), e.restoreImage)
 		// 15. volumes then sqlite, before Docker could fill empty volumes with image files
+		if len(volumes) > 0 {
+			step("volume directories", func() error { return e.checkVolumeDirs(ctx) })
+		}
 		do("volumes", volumes, e.restoreVolume)
 	}
 	do("sqlite", sqlites, e.restoreSQLite)
@@ -450,11 +458,12 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 		step("docker create", func() error { return e.createDocker(ctx) })
 		do("anonymous volumes", anonymous, e.restoreVolume)
 		do("anonymous sqlite", anonymousSQLites, e.restoreSQLite)
+		step("container mounts", func() error { return e.verifyMounts(ctx) })
 		redis := byKind(model.KindRedis)
 		databases := byKind(model.KindPostgresGlobals, model.KindMySQLUsers, model.KindPostgres, model.KindMongo, model.KindMySQL)
 		targets := func(rs []model.SourceResult) func() error {
 			return func() error {
-				if err := e.forgetLostDatabases(ctx, rs); err != nil {
+				if err := e.checkImportedDatabases(ctx, rs); err != nil {
 					return err
 				}
 				return e.checkDatabaseTargets(ctx, rs)
@@ -889,7 +898,7 @@ func (e *Engine) extractVerified(ctx context.Context, r model.SourceResult, rule
 // extractKeeping validates and unpacks an archive. Unless replace is set, files that already exist
 // on this host stay, and those that differ from the backup are recorded.
 func (e *Engine) extractKeeping(ctx context.Context, r model.SourceResult, archive string, rules Rules, dest string, replace bool) error {
-	c, err := compareArchive(archive, rules, dest, nil)
+	c, err := compareArchive(archive, rules, dest, replace, nil)
 	if err != nil {
 		return err
 	}
@@ -1004,7 +1013,7 @@ func (e *Engine) restoreVolume(ctx context.Context, r model.SourceResult) error 
 		}
 	}
 	overwrite := e.overwrite(r.Source.ID)
-	c, err := compareArchive(f.Name(), Rules{Any: true}, v.dir, func(name string) error {
+	c, err := compareArchive(f.Name(), Rules{Any: true}, v.dir, overwrite || untouched, func(name string) error {
 		delete(surplus, name)
 		if link := symlinkAbove(v.dir, name); link != "" {
 			return fmt.Errorf("%s is a symlink on this host but a directory in the backup; refusing to write through it", link)
@@ -1140,15 +1149,17 @@ func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error 
 		e.kept[r.Source.ID] = fileList{Count: 1, Examples: []string{dest}}
 	}
 	sidecars := []string{name + "-wal", name + "-shm", name + "-journal"}
+	before, err := fileStates(target.dir, append(sidecars, name))
+	if err != nil {
+		return err
+	}
 	if !overwrite {
 		// SQLite applies a log to the database next to it: to an existing one, which then is not
 		// what its main file says, or to the restored one.
 		var log string
 		for _, sc := range sidecars {
-			if st, err := target.dir.Lstat(sc); err == nil && (st.Size() > 0 || !st.Mode().IsRegular()) && !strings.HasSuffix(sc, "-shm") {
+			if activeLog(target.dir, sc) {
 				log = sc
-			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
 			}
 		}
 		if _, err := target.dir.Lstat(name); err == nil && !replace {
@@ -1163,14 +1174,6 @@ func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error 
 		}
 		if log != "" {
 			return fmt.Errorf("%s belongs to a different database than the backup; move it away, or use --overwrite to delete it", filepath.Join(filepath.Dir(dest), log))
-		}
-	} else if target.volume != nil {
-		out, err := e.D.Run(ctx, "ps", "-q", "--filter", "volume="+target.volume.name)
-		if err != nil {
-			return err
-		}
-		if len(strings.Fields(string(out))) > 0 {
-			return fmt.Errorf("volume %s of %s is in use by a running container; stop it before the database is replaced", target.volume.name, dest)
 		}
 	}
 	in, err := os.Open(files["database.sqlite"])
@@ -1211,16 +1214,19 @@ func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error 
 		return err
 	}
 
-	if target.untouched && !overwrite && !e.neverStarted(ctx, target.volume.name) { // right before writing
-		return fmt.Errorf("volume %s was used while it was being restored; stop whatever uses it and repeat the restore", target.volume.name)
-	}
 	// Removing the sidecars and replacing the database is not atomic, so the
 	// journal records the destructive phase before it starts (as tarExtract does).
 	alreadyMarked, err := e.recordExtraction(r.Source.ID, true)
 	if err != nil {
 		return err
 	}
-	// Gokupper starts containers only after their restored database files are in place.
+	// The copy took a while. Nothing may have changed since the decision to write.
+	if err := e.checkSQLiteTarget(ctx, target, overwrite, before, append(sidecars, name)); err != nil {
+		if !alreadyMarked {
+			_, _ = e.recordExtraction(r.Source.ID, false)
+		}
+		return fmt.Errorf("%s: %w; stop whatever uses it and repeat the restore", dest, err)
+	}
 	if overwrite {
 		for _, sc := range sidecars {
 			if err := target.dir.Remove(sc); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -1250,6 +1256,67 @@ func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error 
 		_, _ = e.recordExtraction(r.Source.ID, false)
 	}
 	return nil
+}
+
+// checkSQLiteTarget refuses to write next to somebody who uses the database.
+func (e *Engine) checkSQLiteTarget(ctx context.Context, t *sqliteTarget, overwrite bool, before string, names []string) error {
+	if t.volume != nil {
+		out, err := e.D.Run(ctx, "ps", "-q", "--filter", "volume="+t.volume.name)
+		if err != nil {
+			return err
+		}
+		if len(strings.Fields(string(out))) > 0 {
+			return fmt.Errorf("volume %s is in use by a running container", t.volume.name)
+		}
+		if t.untouched && !overwrite && !e.neverStarted(ctx, t.volume.name) {
+			return fmt.Errorf("volume %s was used while it was being restored", t.volume.name)
+		}
+	}
+	now, err := fileStates(t.dir, names)
+	if err == nil && now != before {
+		err = errors.New("the database was changed while it was being restored")
+	}
+	return err
+}
+
+// fileStates describes files so that every change to one of them shows.
+func fileStates(dir *os.Root, names []string) (string, error) {
+	var out strings.Builder
+	for _, name := range names {
+		st, err := dir.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(&out, "%q absent\n", name)
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&out, "%q %s\n", name, fileState(st))
+	}
+	return out.String(), nil
+}
+
+// activeLog reports whether SQLite would apply a log to the database next to it. An empty one, a
+// rollback journal with a zeroed header (journal_mode=PERSIST) and the index of a WAL have no content.
+func activeLog(dir *os.Root, name string) bool {
+	st, err := dir.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) || strings.HasSuffix(name, "-shm") {
+		return false
+	}
+	if err != nil || !st.Mode().IsRegular() {
+		return true
+	}
+	if !strings.HasSuffix(name, "-journal") {
+		return st.Size() > 0
+	}
+	f, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	header := make([]byte, 28)
+	n, err := io.ReadFull(f, header)
+	return (err != nil && n > 0) || len(bytes.Trim(header[:n], "\x00")) > 0
 }
 
 // checkSQLite validates a staged database file. A custom or mapping collation the

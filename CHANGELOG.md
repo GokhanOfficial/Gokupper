@@ -26,9 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database kept different data because `--overwrite` was not given. It used to exit 0
   without a word. `last_restore_result` is `incomplete` in that case.
 - `--resume` downloads finished files, volumes and SQLite databases again and compares
-  them with the host. It adds what is missing and never replaces what was changed.
-- `--overwrite` refuses to replace a SQLite database in a volume that a running
-  container uses. Stop the container first.
+  them with the host. It adds what is missing and never replaces what was changed. An
+  imported database that is empty now is reported as not verified.
+- A SQLite database in a volume that a running container uses is not written, also not
+  with `--overwrite`. Stop the container first.
+- A container that ran at backup time and does not come back is reported, with exit code 3.
 - A failed source now ends the restore after its phase, as documented. Volumes and
   SQLite databases used to be restored even after the files phase had failed.
 
@@ -47,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--resume` skipped sources whose files, volume or database had been lost since the
   interruption, and reported them as restored.
 - Containers could start with other data than the restored one, because the compose file
-  of the host names a different volume, subpath or a mount that covers it. The restore now
+  of the host names a different volume, subpath or directory, or a mount that covers it. The restore now
   compares the mounts before it starts anything.
 - A SQLite database was called identical although a write-ahead log next to it held more
   transactions.
