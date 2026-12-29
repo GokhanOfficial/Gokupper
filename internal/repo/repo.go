@@ -409,6 +409,9 @@ func loadSet(doc document, id, base string) Loaded {
 	if err := json.Unmarshal(mb, &m); err != nil {
 		return fail("manifest: %w", err)
 	}
+	if err := checkBundles(&m); err != nil {
+		return fail("manifest: %w", err)
+	}
 	var cs Checksums
 	if err := json.Unmarshal(kb, &cs); err != nil {
 		return fail("checksums: %w", err)
@@ -438,6 +441,9 @@ func loadUncommitted(doc document, id, base string) Loaded {
 	}
 	var m model.Manifest
 	if err := json.Unmarshal(mb, &m); err != nil {
+		return fail("manifest: %w", err)
+	}
+	if err := checkBundles(&m); err != nil {
 		return fail("manifest: %w", err)
 	}
 	var cs Checksums

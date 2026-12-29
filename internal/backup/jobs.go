@@ -31,6 +31,7 @@ var ErrDatabaseLocked = errors.New("sqlite database is locked")
 
 // MetaDoc is meta.json stored inside DB and SQLite archives.
 type MetaDoc struct {
+	model.SQLiteMetadata
 	SourceID  string    `json:"source_id"`
 	Kind      string    `json:"kind"`
 	DBType    string    `json:"db_type,omitempty"`
@@ -41,13 +42,7 @@ type MetaDoc struct {
 	Container string    `json:"container,omitempty"`
 	OrigPath  string    `json:"original_path,omitempty"`
 	Entry     string    `json:"entry"`
-	Integrity string    `json:"integrity,omitempty"`
-	Sidecars  []string  `json:"sidecars_seen,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
-	Mode      uint32    `json:"mode,omitempty"`
-	Uid       int       `json:"uid,omitempty"`
-	Gid       int       `json:"gid,omitempty"`
-	HasOwner  bool      `json:"has_owner,omitempty"`
 }
 
 // Archive directory per kind inside a set.
@@ -103,8 +98,7 @@ func (r *Runner) minFree() uint64 { return uint64(r.Cfg.MinFreeDiskMB) << 20 / 4
 
 func (r *Runner) relOf(abs string) string { return stream.CleanRel(abs) }
 
-// prepare builds the producer for a source. Temp files exist only for DB dumps and SQLite copies,
-// one source at a time.
+// prepare builds the producer for a standalone source. Only dumps and SQLite copies use temp files.
 func (r *Runner) prepare(ctx context.Context, s *model.Source) (*prepared, error) {
 	noop := func() {}
 	switch s.Kind {
@@ -296,7 +290,27 @@ func (r *Runner) prepDB(ctx context.Context, s *model.Source) (*prepared, error)
 	return &prepared{stream.FilesProducer([]stream.Entry{{Name: "meta.json", Data: mb}, {Name: entry, Path: f.Name()}}), f.Remove}, nil
 }
 
+type sqliteCopy struct {
+	source  *model.Source
+	path    string
+	size    int64
+	meta    MetaDoc
+	cleanup func()
+}
+
+func (c *sqliteCopy) standalone() *prepared {
+	return &prepared{stream.FilesProducer([]stream.Entry{{Name: "meta.json", Data: mustJSON(c.meta)}, {Name: "database.sqlite", Path: c.path}}), c.cleanup}
+}
+
 func (r *Runner) prepSQLite(ctx context.Context, s *model.Source) (*prepared, error) {
+	c, err := r.snapshotSQLite(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	return c.standalone(), nil
+}
+
+func (r *Runner) snapshotSQLite(ctx context.Context, s *model.Source) (*sqliteCopy, error) {
 	st, err := os.Stat(s.Path)
 	if err != nil {
 		return nil, err
@@ -324,7 +338,7 @@ func (r *Runner) prepSQLite(ctx context.Context, s *model.Source) (*prepared, er
 			os.Remove(tmp + sfx)
 		}
 	}
-	fail := func(e error) (*prepared, error) { rm(); return nil, e }
+	fail := func(e error) (*sqliteCopy, error) { rm(); return nil, e }
 	// The temporary directory is the working directory, so the dot command only ever receives a
 	// quote-free file name from os.CreateTemp (GK-15: never interpolate quotes into .backup).
 	base := filepath.Base(tmp)
@@ -368,10 +382,18 @@ func (r *Runner) prepSQLite(ctx context.Context, s *model.Source) (*prepared, er
 	default:
 		return fail(fmt.Errorf("sqlite %s failed on the backup copy: %s", check, outStr))
 	}
-	tf, _ := os.OpenFile(tmp, os.O_RDONLY, 0)
+	tf, err := os.Open(tmp)
+	if err != nil {
+		return fail(err)
+	}
+	defer tf.Close() // a batch must not hold one descriptor per database
+	info, err := tf.Stat()
+	if err != nil {
+		return fail(err)
+	}
 	f.File = tf
 	f.Track()
-	meta := MetaDoc{SourceID: s.ID, Kind: s.Kind, OrigPath: s.Path, Entry: "database.sqlite", Integrity: integrity, CreatedAt: time.Now().UTC()}
+	meta := MetaDoc{SourceID: s.ID, Kind: s.Kind, OrigPath: s.Path, Entry: "database.sqlite", SQLiteMetadata: model.SQLiteMetadata{Integrity: integrity}, CreatedAt: time.Now().UTC()}
 	meta.Mode = uint32(st.Mode().Perm())
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		meta.Uid, meta.Gid, meta.HasOwner = int(sys.Uid), int(sys.Gid), true
@@ -379,8 +401,7 @@ func (r *Runner) prepSQLite(ctx context.Context, s *model.Source) (*prepared, er
 	for _, sc := range sidecarsOf(s.Path) {
 		meta.Sidecars = append(meta.Sidecars, filepath.Base(sc))
 	}
-	mb, _ := json.MarshalIndent(meta, "", "  ")
-	return &prepared{stream.FilesProducer([]stream.Entry{{Name: "meta.json", Data: mb}, {Name: "database.sqlite", Path: tmp}}), rm}, nil
+	return &sqliteCopy{source: s, path: tmp, size: info.Size(), meta: meta, cleanup: rm}, nil
 }
 
 // sqliteBusyMS is how long sqlite3 waits for a lock, from timeouts.sqlite_busy_seconds.

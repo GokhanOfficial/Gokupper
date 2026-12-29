@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Small SQLite databases now share bounded archives automatically. Backup,
+  verification and restore make remote calls per archive. Every database
+  keeps its own snapshot, checksum, source ID and restore report.
+- **Update recovery binaries** before restoring sets with shared archives.
+  Older readers reject the named `format_version`. Existing sets and
+  `config.json` remain valid.
+
+### Fixed
+
+- With `verify_upload: "size"`, SQLite uploads are now checked before the
+  parent archive excludes their databases and sidecars.
+- Partial backups no longer count unselected sources as failures in `status.json`.
+
 ## [1.3.0] - 2026-12-25
 
 Restores that say what they did not restore. Existing sets stay valid and `config.json`

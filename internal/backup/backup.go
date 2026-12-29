@@ -239,6 +239,7 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 	pendingParents := map[string]bool{}
 	for si, kinds := range stages {
 		if si == 3 {
+			r.verifySizes(ctx, setID, partial, true)
 			r.applySQLiteExcludes(plan)
 			for _, s := range deferred {
 				if s.Kind == model.KindSQLite && s.Meta["parent"] != "" {
@@ -264,6 +265,7 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 	r.runStage(ctx, deferred, base, true)
 	if len(lateFiles) > 0 && ctx.Err() == nil {
+		r.verifySizes(ctx, setID, partial, true)
 		r.applySQLiteExcludes(deferred)
 		lateDeferred := r.runStage(ctx, lateFiles, base, false)
 		r.runStage(ctx, lateDeferred, base, true)
@@ -294,9 +296,27 @@ func (r *Runner) warnRemoteCapacity(ctx context.Context) {
 }
 
 func (r *Runner) runStage(ctx context.Context, jobs []*model.Source, base string, finalAttempt bool) []*model.Source {
+	var candidates, anonymous, other []*model.Source
+	for _, s := range jobs {
+		switch {
+		case !bundleCandidate(s):
+			other = append(other, s)
+		case dockerx.IsAnonymousName(s.Volume):
+			// Anonymous volumes are restored in a later phase. Keep their
+			// snapshots separate to avoid downloading a bundle twice.
+			anonymous = append(anonymous, s)
+		default:
+			candidates = append(candidates, s)
+		}
+	}
+	var deferred []*model.Source
+	if len(candidates)+len(anonymous) > 1 {
+		deferred = r.backupSQLite(ctx, candidates, base, finalAttempt)
+		deferred = append(deferred, r.backupSQLite(ctx, anonymous, base, finalAttempt)...)
+		jobs = other
+	}
 	sem := make(chan struct{}, r.Cfg.MaxConcurrent)
 	var wg sync.WaitGroup
-	var deferred []*model.Source
 	for _, s := range jobs {
 		sem <- struct{}{}
 		wg.Add(1)
@@ -310,22 +330,26 @@ func (r *Runner) runStage(ctx context.Context, jobs []*model.Source, base string
 				r.mu.Unlock()
 				return
 			}
-			if res.Error != "" {
-				r.Log.Printf("source %s (%s) FAILED [%s]: %s", s.ID, s.Kind, res.Code, res.Error)
-			}
-			r.mu.Lock()
-			r.results[s.ID] = res
-			if res.Error != "" {
-				s.State, s.Reason = model.StateFailed, res.Code
-				r.Status.AddError(res.Code)
-			} else {
-				s.State = model.StateProtected
-			}
-			r.mu.Unlock()
+			r.recordResult(s, res)
 		}(s)
 	}
 	wg.Wait()
 	return deferred
+}
+
+func (r *Runner) recordResult(s *model.Source, res *model.SourceResult) {
+	if res.Error != "" {
+		r.Log.Printf("source %s (%s) FAILED [%s]: %s", s.ID, s.Kind, res.Code, res.Error)
+	}
+	r.mu.Lock()
+	r.results[s.ID] = res
+	if res.Error != "" {
+		s.State, s.Reason = model.StateFailed, res.Code
+		r.Status.AddError(res.Code)
+	} else {
+		s.State = model.StateProtected
+	}
+	r.mu.Unlock()
 }
 
 var archiveBackoff = rclone.NextBackoff
@@ -360,6 +384,26 @@ func (r *Runner) backupSource(ctx context.Context, s *model.Source, base string,
 			return fail(err), false
 		}
 	}
+	err, limited := r.retryArchive(ctx, s.ID, rel, finalAttempt, func(actx context.Context) error {
+		start := time.Now()
+		p, err := r.prepare(actx, s)
+		if err != nil {
+			return err
+		}
+		defer p.cleanup()
+		res.Archive, err = r.upload(actx, s, base, rel, p.prod, start)
+		return err
+	})
+	if err != nil {
+		return fail(err), limited
+	}
+	res.Source = *s
+	r.Log.Printf("source %s (%s) archived: %d bytes", s.ID, s.Kind, res.Archive.Size)
+	return res, false
+}
+
+// A local snapshot has no remote path to delete on failure.
+func (r *Runner) retryArchive(ctx context.Context, id, rel string, finalAttempt bool, fn func(context.Context) error) (err error, rateLimited bool) {
 	var lastErr error
 	baseBackoff := time.Duration(r.Cfg.Timeouts.BackoffSeconds) * time.Second
 	backoff := baseBackoff
@@ -369,27 +413,27 @@ func (r *Runner) backupSource(ctx context.Context, s *model.Source, base string,
 	}
 	for attempt := 0; attempt <= retries; attempt++ {
 		if err := r.gate.Wait(ctx); err != nil {
-			return fail(err), false
+			return err, false
 		}
 		if finalAttempt || attempt > 0 {
 			if finalAttempt {
-				r.Log.Printf("retrying deferred source %s", s.ID)
+				r.Log.Printf("retrying deferred source %s", id)
 			} else {
-				r.Log.Printf("retry %d for %s after error: %v", attempt, s.ID, lastErr)
+				r.Log.Printf("retry %d for %s after error: %v", attempt, id, lastErr)
 			}
 			r.mu.Lock()
 			r.Status.AddRetry()
 			r.mu.Unlock()
 		}
-		rec, err := r.attempt(ctx, s, base, rel)
+		actx, cancel := context.WithTimeout(ctx, time.Duration(r.Cfg.Timeouts.ArchiveSeconds)*time.Second)
+		err := fn(actx)
+		cancel()
 		if err == nil {
-			res.Archive = rec
-			res.Source = *s
-			r.Log.Printf("source %s (%s) archived: %d bytes", s.ID, s.Kind, rec.Size)
-			return res, false
+			return nil, false
 		}
 		lastErr = err
-		// SQLite already spent its busy timeout inside the attempt.
+		// SQLite already spent its busy timeout. A failed verification is
+		// retried with a new upload: VerifyRemote has repeated the read itself.
 		stopRetrying := errors.Is(err, ErrLocalDisk) || errors.Is(err, ErrDatabaseLocked)
 		rateLimited = !stopRetrying && rclone.IsRateLimited(err)
 		if !stopRetrying && (rateLimited || attempt < retries) {
@@ -398,33 +442,27 @@ func (r *Runner) backupSource(ctx context.Context, s *model.Source, base string,
 		if rateLimited {
 			r.gate.Trip(backoff)
 		}
-		_ = r.RC.DeleteFile(context.WithoutCancel(ctx), rel) // never leave a partial remote object
+		if rel != "" {
+			_ = r.RC.DeleteFile(context.WithoutCancel(ctx), rel)
+		}
 		if stopRetrying {
 			break
 		}
 		if !rateLimited && attempt < retries {
 			if err := sysutil.Sleep(ctx, backoff); err != nil {
-				return fail(err), false
+				return err, false
 			}
 		}
 		backoff *= 2
 	}
-	return fail(lastErr), rateLimited
+	return lastErr, rateLimited
 }
 
-func (r *Runner) attempt(ctx context.Context, s *model.Source, base, rel string) (*model.ArchiveRecord, error) {
-	actx, cancel := context.WithTimeout(ctx, time.Duration(r.Cfg.Timeouts.ArchiveSeconds)*time.Second)
-	defer cancel()
-	t0 := time.Now()
-	p, err := r.prepare(actx, s)
-	if err != nil {
-		return nil, err
-	}
-	defer p.cleanup()
+func (r *Runner) upload(actx context.Context, s *model.Source, base, rel string, prod stream.Producer, t0 time.Time) (*model.ArchiveRecord, error) {
 	if err := r.gate.Wait(actx); err != nil {
 		return nil, err
 	}
-	res, err := stream.Upload(actx, r.RC, rel, r.Cfg.Compression, p.prod)
+	res, err := stream.Upload(actx, r.RC, rel, r.Cfg.Compression, prod)
 	if err != nil {
 		return nil, err
 	}
@@ -452,11 +490,12 @@ func (r *Runner) attempt(ctx context.Context, s *model.Source, base, rel string)
 }
 
 // verifySizes is the verification of a run with verify_upload "size": rclone has compared the
-// checksum of every upload, and one listing now proves that each archive exists in full.
-func (r *Runner) verifySizes(ctx context.Context, setID string, partial bool) {
+// checksum of every upload, and a listing proves each archive exists in full.
+// Check SQLite before excluding it from parents.
+func (r *Runner) verifySizes(ctx context.Context, setID string, partial, sqliteOnly bool) {
 	var pending []*model.SourceResult
 	for _, res := range r.results {
-		if res.Archive != nil && !res.Archive.Verified {
+		if res.Archive != nil && !res.Archive.Verified && (!sqliteOnly || res.Source.Kind == model.KindSQLite) {
 			pending = append(pending, res)
 		}
 	}
@@ -503,6 +542,9 @@ func (r *Runner) applySQLiteExcludes(plan []*model.Source) {
 		if s.Kind != model.KindSQLite || s.State != model.StateProtected {
 			continue
 		}
+		if res := r.results[s.ID]; res == nil || res.Archive == nil || !res.Archive.Verified {
+			continue
+		}
 		parent := byID[s.Meta["parent"]]
 		if parent == nil {
 			continue
@@ -530,7 +572,11 @@ func (r *Runner) printDryRun(plan []*model.Source, base string) {
 			r.printf("    reason: %s\n", s.Reason)
 		}
 		if s.State == model.StateDetected {
-			r.printf("    -> %s/%s/%s.tar.gz\n", base, archiveDir(s.Kind), s.ID)
+			if bundleCandidate(s) {
+				r.printf("    -> %s/sqlite/ (may share a SQLite archive)\n", base)
+			} else {
+				r.printf("    -> %s/%s/%s.tar.gz\n", base, archiveDir(s.Kind), s.ID)
+			}
 			for _, e := range s.Excludes {
 				r.printf("    exclude: %s\n", e)
 			}
@@ -570,7 +616,7 @@ func preflightErrorCode(name string) string {
 func (r *Runner) finalize(ctx context.Context, start time.Time, setID, base string, plan []*model.Source, partial bool) (*Result, error) {
 	interrupted := ctx.Err() != nil
 	ctx = context.WithoutCancel(ctx) // documents are still written so the set is clearly marked incomplete
-	r.verifySizes(ctx, setID, partial)
+	r.verifySizes(ctx, setID, partial, false)
 	// Dump-covered volumes/binds are only protected if every dump of that container succeeded.
 	for _, s := range r.Inv.Sources {
 		if s.Meta["covered"] == "dump" {
@@ -581,7 +627,7 @@ func (r *Runner) finalize(ctx context.Context, start time.Time, setID, base stri
 			}
 		}
 	}
-	m := &model.Manifest{SchemaVersion: 1, FormatVersion: 1, GokupperVersion: r.Version, SetID: setID, OS: "linux", Arch: runtime.GOARCH, CreatedAt: start,
+	m := &model.Manifest{SchemaVersion: 1, FormatVersion: model.LegacyFormat, GokupperVersion: r.Version, SetID: setID, OS: "linux", Arch: runtime.GOARCH, CreatedAt: start,
 		Partial: partial, Compression: r.Cfg.Compression, DockerVersion: r.Inv.DockerVersion, RequiredTools: r.requiredTools(plan)}
 	m.Hostname, _ = os.Hostname()
 	if cb, err := json.Marshal(r.Cfg); err == nil {
@@ -615,9 +661,14 @@ func (r *Runner) finalize(ctx context.Context, start time.Time, setID, base stri
 			r.Status.AddError(status.ErrUnsupportedSource)
 		}
 		if res.Archive != nil {
-			archives++
 			okSrc++
-			total += res.Archive.Size
+			if res.Archive.Member != nil {
+				m.FormatVersion = model.BundleFormat
+			}
+			if _, seen := cs.Files[res.Archive.Path]; !seen {
+				archives++
+				total += res.Archive.Size
+			}
 			cs.Files[res.Archive.Path] = repo.FileSum{SHA256: res.Archive.SHA256, Size: res.Archive.Size}
 		}
 		if s.DBType != "" && s.DBName != "_globals" && res.Archive != nil {

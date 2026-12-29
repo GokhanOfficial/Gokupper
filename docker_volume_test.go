@@ -269,6 +269,8 @@ func (p *dockerProject) destroy() {
 func TestDockerVolumeDisasterRecovery(t *testing.T) {
 	p := newDockerProject(t)
 	p.change()
+	// Exercise bundled SQLite installation, including the live-volume guard below.
+	p.sqlite(filepath.Join(p.mountpoint(p.dataVolume()), "second.db"), "create table t(a); insert into t values(9)")
 	want := p.volumes(p.dataVolume(), p.sharedVolume())
 	if want[p.dataVolume()+"/app.db"] != "1,2,3" || !strings.Contains(want[p.dataVolume()+"/settings.ini"], "user setting") {
 		t.Fatalf("the fixture has no user data: %v", want)

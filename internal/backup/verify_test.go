@@ -67,7 +67,7 @@ exec "$TEST_REAL_RCLONE" "$@"`)
 // not be dumped and uploaded a second time.
 func TestBrokenVerificationReadDoesNotRepeatTheUpload(t *testing.T) {
 	r, calls := projectRunner(t, `
-case "$1:$2" in cat:*/projects/*.tar.gz)
+case "$1:$2" in cat:*/projects/proj-*.tar.gz)
     if mkdir "$TEST_STATE/broken" 2>/dev/null; then echo 'connection reset by peer' >&2; exit 1; fi ;;
 esac`)
 	r.Cfg.Timeouts.Retries, r.Cfg.Timeouts.BackoffSeconds = 1, 0
@@ -77,6 +77,54 @@ esac`)
 	}
 	if up, down := countProject(calls, "rcat"), countProject(calls, "cat"); up != 1 || down != 2 {
 		t.Fatalf("project archive was uploaded %d times and read %d times, want 1 and 2", up, down)
+	}
+}
+
+// An archive that arrived damaged, or whose read-back hit the rate limit, is uploaded again.
+// One bad transfer must not cost every database of a shared archive.
+func TestDamagedUploadIsRepeated(t *testing.T) {
+	wait := archiveBackoff
+	archiveBackoff = func(time.Duration, time.Duration, error) time.Duration { return time.Millisecond }
+	t.Cleanup(func() { archiveBackoff = wait })
+	for _, tc := range []struct {
+		name, pattern string
+		retries       int
+		hook          string
+	}{
+		{"project damaged", "projects/proj-", 1, `rcat:*/projects/proj-*.tar.gz)
+    if mkdir "$TEST_STATE/bad" 2>/dev/null; then head -c 20 | "$TEST_REAL_RCLONE" "$@"; exit 0; fi ;;`},
+		{"bundle damaged", "sqlite/bundle-", 1, `rcat:*/sqlite/bundle-*.tar.gz)
+    if mkdir "$TEST_STATE/bad" 2>/dev/null; then head -c 20 | "$TEST_REAL_RCLONE" "$@"; exit 0; fi ;;`},
+		// Without retries of its own, a rate-limited archive is deferred and tried once more.
+		{"bundle read rate-limited", "sqlite/bundle-", 0, `rcat:*/sqlite/bundle-*.tar.gz) echo x >> "$TEST_STATE/uploads" ;;
+cat:*/sqlite/bundle-*.tar.gz)
+    if [ "$(wc -l < "$TEST_STATE/uploads")" -eq 1 ]; then echo 'googleapi: Error 429: rateLimitExceeded' >&2; exit 1; fi ;;`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := projectRunner(t, "case \"$1:$2\" in "+tc.hook+"\nesac")
+			r.Cfg.Discovery.SQLite = true
+			r.Cfg.Timeouts.Retries, r.Cfg.Timeouts.BackoffSeconds = tc.retries, 0
+			for _, name := range []string{"a.db", "b.db"} {
+				newSQLiteDB(t, filepath.Join(r.Home, "project", name))
+			}
+			res, err := r.Run(context.Background(), Options{})
+			if err != nil || !res.Complete {
+				t.Fatalf("run = %+v, %v, codes %v", res, err, r.Status.S.General.ErrorCodes)
+			}
+			b, err := os.ReadFile(filepath.Join(r.Home, "calls"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			up := 0
+			for _, l := range strings.Split(string(b), "\n") {
+				if strings.HasPrefix(l, "rcat ") && strings.Contains(l, tc.pattern) {
+					up++
+				}
+			}
+			if up != 2 {
+				t.Errorf("uploaded %d times, want 2", up)
+			}
+		})
 	}
 }
 
@@ -107,7 +155,7 @@ func TestVerifyUploadSize(t *testing.T) {
 		"missing":   `cat > /dev/null; exit 0`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			r, _ := projectRunner(t, `case "$1:$2" in rcat:*/projects/*.tar.gz) `+damage+` ;; esac`)
+			r, _ := projectRunner(t, `case "$1:$2" in rcat:*/projects/proj-*.tar.gz) `+damage+` ;; esac`)
 			r.Cfg.VerifyUpload = config.VerifySize
 			res, err := r.Run(context.Background(), Options{})
 			if err != nil || res.Complete {

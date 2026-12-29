@@ -2,6 +2,7 @@
 package model
 
 import (
+	"fmt"
 	"strings"
 	"time"
 )
@@ -44,7 +45,7 @@ func IsDatabase(kind string) bool {
 	return false
 }
 
-// Source is one logical unit that gets its own tar.gz archive.
+// Source is one logical unit of backup and restore.
 type Source struct {
 	ID          string            `json:"id"`
 	Kind        string            `json:"kind"`
@@ -90,19 +91,43 @@ func (s *Source) Required() bool {
 	return s.State == StateDetected || s.State == StateFailed || s.State == StateRequiresConfig
 }
 
+// A bundle contains only regular files named <source_id>.sqlite. These are
+// limits on the actual snapshots, including any pages copied from the WAL.
+const (
+	SQLiteMemberLimit = 8 << 20
+	SQLiteBundleLimit = 64 << 20
+	SQLiteBundleCount = 256
+)
+
+type SQLiteMetadata struct {
+	Integrity string   `json:"integrity,omitempty"`
+	Sidecars  []string `json:"sidecars_seen,omitempty"`
+	Mode      uint32   `json:"mode,omitempty"`
+	Uid       int      `json:"uid,omitempty"`
+	Gid       int      `json:"gid,omitempty"`
+	HasOwner  bool     `json:"has_owner,omitempty"`
+}
+
+type SQLiteMember struct {
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+	SQLiteMetadata
+}
+
 // ArchiveRecord describes one uploaded archive in the manifest.
 type ArchiveRecord struct {
-	SourceID    string    `json:"source_id"`
-	Kind        string    `json:"kind"`
-	Path        string    `json:"path"` // relative to the set directory
-	Size        int64     `json:"size"`
-	RawSize     int64     `json:"raw_size"`
-	SHA256      string    `json:"sha256"`
-	DurationMS  int64     `json:"duration_ms"`
-	Verified    bool      `json:"verified"`
-	VerifyMode  string    `json:"verify_mode,omitempty"`
-	Warnings    []string  `json:"warnings,omitempty"`
-	CompletedAt time.Time `json:"completed_at"`
+	Member      *SQLiteMember `json:"sqlite_member,omitempty"`
+	SourceID    string        `json:"source_id"`
+	Kind        string        `json:"kind"`
+	Path        string        `json:"path"` // relative to the set directory
+	Size        int64         `json:"size"`
+	RawSize     int64         `json:"raw_size"`
+	SHA256      string        `json:"sha256"`
+	DurationMS  int64         `json:"duration_ms"`
+	Verified    bool          `json:"verified"`
+	VerifyMode  string        `json:"verify_mode,omitempty"`
+	Warnings    []string      `json:"warnings,omitempty"`
+	CompletedAt time.Time     `json:"completed_at"`
 }
 
 // SourceResult is the per-source outcome recorded in the manifest.
@@ -113,10 +138,43 @@ type SourceResult struct {
 	Code    string         `json:"code,omitempty"`
 }
 
+// Old readers accept every integer format_version without checking it.
+// A named format makes those readers reject the manifest at decode time.
+type Format int
+
+const (
+	LegacyFormat Format = 1
+	BundleFormat Format = 2
+)
+
+func (f Format) MarshalJSON() ([]byte, error) {
+	switch f {
+	case 0:
+		return []byte("0"), nil
+	case LegacyFormat:
+		return []byte("1"), nil
+	case BundleFormat:
+		return []byte(`"sqlite-bundles-v2"`), nil
+	}
+	return nil, fmt.Errorf("unknown manifest format %d", f)
+}
+
+func (f *Format) UnmarshalJSON(b []byte) error {
+	switch string(b) {
+	case "0", "1":
+		*f = LegacyFormat
+	case `"sqlite-bundles-v2"`:
+		*f = BundleFormat
+	default:
+		return fmt.Errorf("unsupported manifest format_version %s, update gokupper", b)
+	}
+	return nil
+}
+
 // Manifest is the recovery manifest of one backup set.
 type Manifest struct {
 	SchemaVersion   int            `json:"schema_version"`
-	FormatVersion   int            `json:"format_version"`
+	FormatVersion   Format         `json:"format_version"`
 	GokupperVersion string         `json:"gokupper_version"`
 	SetID           string         `json:"set_id"`
 	Hostname        string         `json:"hostname"`
@@ -149,4 +207,24 @@ type Complete struct {
 type Latest struct {
 	SetID     string    `json:"set_id"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Archives groups backed-up sources by physical object in order of first appearance.
+func Archives(results []SourceResult) [][]SourceResult {
+	var groups [][]SourceResult
+	index := make(map[string]int)
+	for _, r := range results {
+		if r.Archive == nil {
+			continue
+		}
+		path := r.Archive.Path
+		i, ok := index[path]
+		if !ok {
+			i = len(groups)
+			index[path] = i
+			groups = append(groups, nil)
+		}
+		groups[i] = append(groups[i], r)
+	}
+	return groups
 }
