@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-29
+
+Backups of hosts with many small SQLite databases take far fewer remote calls.
+**A set with shared archives needs 1.4.0 or newer to restore.**
+
 ### Changed
 
 - Small SQLite databases now share bounded archives automatically. Backup,
