@@ -347,11 +347,9 @@ func describeSet(s repo.SetInfo, l repo.Loaded) (state, extra string) {
 	}
 	var tot int64
 	n := 0
-	for _, r := range l.Manifest.Results {
-		if r.Archive != nil {
-			tot += r.Archive.Size
-			n++
-		}
+	for _, group := range model.Archives(l.Manifest.Results) {
+		tot += group[0].Archive.Size
+		n++
 	}
 	return "complete", fmt.Sprintf("%d archives, %d MiB", n, tot>>20)
 }
@@ -453,14 +451,17 @@ func cmdVerify(ctx context.Context, args []string) error {
 		return err
 	}
 	bad := 0
-	for _, r := range m.Results {
-		if r.Archive == nil {
-			continue
-		}
+	for _, group := range model.Archives(m.Results) {
+		r := group[0]
 		verr := repo.CheckArchive(m, cs, sizes, r.Archive)
 		if verr == nil && !*quick {
 			// Partial sets live under partial/<id>, not sets/<id> (GK-01).
-			_, verr = rp.VerifyRemote(ctx, repo.SetPathFor(id, m.Partial)+"/"+r.Archive.Path, r.Archive.Size, r.Archive.SHA256)
+			base := repo.SetPathFor(id, m.Partial)
+			if r.Archive.Member != nil {
+				verr = rp.ReadBundle(ctx, base, group, "", nil)
+			} else {
+				_, verr = rp.VerifyRemote(ctx, base+"/"+r.Archive.Path, r.Archive.Size, r.Archive.SHA256)
+			}
 		}
 		if ctx.Err() != nil {
 			return ctx.Err() // interrupted: the remaining archives are not damaged

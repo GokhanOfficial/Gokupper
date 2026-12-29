@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"os/exec"
@@ -188,9 +189,10 @@ func firstLines(s string, n int) string {
 
 // Entry is one regular file in a Go-generated tar.
 type Entry struct {
-	Name string
-	Path string // read from disk (size known) ...
-	Data []byte // ... or in-memory data
+	Digest hash.Hash // optional digest of the bytes actually sent, reset on each attempt
+	Name   string
+	Path   string // read from disk (size known) ...
+	Data   []byte // ... or in-memory data
 }
 
 // FilesProducer writes the entries as a standard tar (sizes are known up front).
@@ -216,7 +218,12 @@ func FilesProducer(entries []Entry) Producer {
 					f.Close()
 					return nil, err
 				}
-				n, err := io.Copy(tw, f)
+				var dst io.Writer = tw
+				if e.Digest != nil {
+					e.Digest.Reset()
+					dst = io.MultiWriter(tw, e.Digest)
+				}
+				n, err := io.Copy(dst, f)
 				f.Close()
 				if err != nil {
 					return nil, err

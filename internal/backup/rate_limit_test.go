@@ -66,7 +66,7 @@ func TestBackupDefersRateLimitedArchive(t *testing.T) {
 			t.Setenv("TEST_MODE", tc.mode)
 			installFakeTool(t, "rclone", `
 case "$1:$2" in
-rcat:*/projects/*.tar.gz)
+rcat:*/projects/proj-*.tar.gz)
     if mkdir "$TEST_STATE/first" 2>/dev/null; then
         printf '%s\n' "$2" > "$TEST_STATE/limited"
         echo failed >> "$TEST_EVENTS"
@@ -88,7 +88,7 @@ rcat:*/projects/*.tar.gz)
         date +%s%N > "$TEST_STATE/later-time"
     fi
     ;;
-deletefile:*/projects/*.tar.gz)
+deletefile:*/projects/proj-*.tar.gz)
     if [ "$2" = "$(cat "$TEST_STATE/limited")" ] && [ ! -f "$TEST_STATE/cleaned" ]; then
         date +%s%N > "$TEST_STATE/limited-time"
         touch "$TEST_STATE/cleaned"
@@ -155,6 +155,11 @@ exec "$TEST_REAL_RCLONE" "$@"`)
 }
 
 func TestBackupDefersParentOfRateLimitedSQLiteArchive(t *testing.T) {
+	t.Run("standalone", func(t *testing.T) { checkDeferredSQLite(t, false) })
+	t.Run("bundle", func(t *testing.T) { checkDeferredSQLite(t, true) })
+}
+
+func checkDeferredSQLite(t *testing.T, bundle bool) {
 	realRclone, err := exec.LookPath("rclone")
 	if err != nil {
 		t.Skip("rclone missing")
@@ -168,6 +173,10 @@ func TestBackupDefersParentOfRateLimitedSQLiteArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	newSQLiteDB(t, filepath.Join(project, "app.db"))
+	if bundle {
+		newSQLiteDB(t, filepath.Join(project, "second.db"))
+		r.Cfg.VerifyUpload = config.VerifySize
+	}
 	if err := os.WriteFile(filepath.Join(project, "file.txt"), []byte("example"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +208,7 @@ exec "$TEST_REAL_RCLONE" "$@"`)
 		}
 		path := filepath.Join(r.RC.Base, repo.SetPath(result.SetID), src.Archive.Path)
 		out, err := exec.CommandContext(ctx, "tar", "tzf", path).CombinedOutput()
-		if err != nil || !strings.Contains(string(out), "/file.txt\n") || strings.Contains(string(out), "/app.db") {
+		if err != nil || !strings.Contains(string(out), "/file.txt\n") || strings.Contains(string(out), "/app.db") || strings.Contains(string(out), "/second.db") {
 			t.Fatalf("parent archive must have project files and omit the separately archived database: %v\n%s", err, out)
 		}
 		return

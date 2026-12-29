@@ -313,9 +313,10 @@ gokupper verify [--latest] [--set ID] [--quick]
 
 `list` shows every set with its state (`complete`, `INCOMPLETE`, `INVALID`) and
 marks the current `latest`. `status` prints `status.json`. `verify` re-downloads
-each archive of a set and compares its sha256 (`--quick` compares size only);
-a successful full verify also records `last_verify_at`. It proves that the
-archives are intact, not that they restore; see
+each shared SQLite archive once and checks both its SHA-256 and the SHA-256 of
+every database inside. Other archives use the backend SHA-256 when available.
+`--quick` compares sizes only. A successful full verify records `last_verify_at`.
+For a recovery test, see
 [Rehearsing a restore](#rehearsing-a-restore).
 
 ### `retention`
@@ -502,6 +503,28 @@ listed names are considered; `exclude` wins otherwise. Including a volume in
 Use `"copy"` only for databases you cannot make quiescent; a `.backup` taken by
 `sqlite3` is always the preferred path.
 
+Gokupper automatically groups small SQLite snapshots into shared archives.
+Each database still gets its own consistent copy, integrity check, source ID
+and manifest checksum. If a copy fails, Gokupper reports that database
+separately and leaves its raw files eligible for the parent archive. The
+raw copy can be inconsistent.
+
+A shared archive holds up to 256 databases and 64 MiB of database data.
+Files larger than 8 MiB and singletons keep their own archives. Backup stages
+one batch plus the current snapshot in the private temporary directory.
+`restore --source ID` reads and checks the whole shared archive and stages
+only the requested database. Archive counts and byte totals count each
+object once. SQLite and source counters count individual databases.
+A partial backup reports outcomes only for the selected sources.
+
+**Restore compatibility.** Sets with shared archives use
+`format_version: "sqlite-bundles-v2"`. Earlier readers expect a number and
+refuse these manifests with an error mentioning `format_version`. Update
+your recovery binary before restoring them. An old binary resolving
+`--latest` can fall back to an older readable set. This version still reads
+older sets and writes format 1 for sets without shared archives. No
+configuration change is needed.
+
 ### `databases[]`
 
 Per-container overrides, discovered values otherwise:
@@ -572,9 +595,10 @@ How a backup checks what it uploaded:
   proves that the stored data can be read and decrypted, but it transfers
   everything twice and is usually the longest part of a run. Remotes with sha256
   support are asked for the hash instead.
-- `"size"` checks with one listing, before the set is committed, that every archive
-  exists with the right size. The content is only covered by the checksum that
-  rclone itself compares after an upload. A crypt remote does that when the storage
+- `"size"` uses batched listings to check that each archive exists with the
+  right size. SQLite uploads are checked before their files are excluded from
+  parent archives. Other uploads are checked before commit. Content is covered
+  by the checksum that rclone itself compares after an upload. A crypt remote does that when the storage
   below it has a hash for the object: Google Drive does, plain WebDAV, FTP and large
   S3 uploads usually do not. Run `gokupper verify` regularly if you choose this.
 

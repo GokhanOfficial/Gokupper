@@ -372,10 +372,7 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 	}
 	// A failure lets the current phase finish, because its sources do not depend on each other,
 	// but no later phase starts: those build on the earlier ones.
-	do := func(phase string, rs []model.SourceResult, fn func(context.Context, model.SourceResult) error) {
-		if len(failed) > 0 {
-			return
-		}
+	runSources := func(phase string, rs []model.SourceResult, fn func(context.Context, model.SourceResult) error) {
 		for _, r := range rs {
 			if ctx.Err() != nil {
 				err := errors.New("the remaining sources were not restored; repeat the command with --resume to continue")
@@ -410,6 +407,51 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 				}
 				e.failures[id] = err.Error()
 				fail(id, err)
+			}
+		}
+	}
+	do := func(phase string, rs []model.SourceResult, fn func(context.Context, model.SourceResult) error) {
+		if len(failed) == 0 {
+			runSources(phase, rs, fn)
+		}
+	}
+	// Keep the journal and failure handling per database. A failed
+	// download affects its group, and the rest of the phase still runs.
+	doSQLite := func(phase string, rs []model.SourceResult) {
+		if len(failed) > 0 || len(rs) == 0 {
+			return
+		}
+		bundles := map[string][]model.SourceResult{}
+		for _, group := range model.Archives(e.man.Results) {
+			if a := group[0].Archive; a.Member != nil {
+				bundles[a.Path] = group
+			}
+		}
+		for _, group := range model.Archives(rs) {
+			a := group[0].Archive
+			if a.Member == nil {
+				runSources(phase, group, e.restoreSQLite)
+			} else {
+				selected := map[string]bool{}
+				for _, r := range group {
+					selected[r.Source.ID] = true
+				}
+				dir, err := os.MkdirTemp(e.Tmp.Dir, "bundle-*")
+				if err == nil {
+					err = e.Repo.ReadBundle(ctx, e.base, bundles[a.Path], dir, selected)
+				}
+				runSources(phase, group, func(ctx context.Context, r model.SourceResult) error {
+					if err != nil {
+						return err
+					}
+					return e.installSQLite(ctx, r, filepath.Join(dir, r.Source.ID+".sqlite"), r.Archive.Member.SQLiteMetadata)
+				})
+				if dir != "" {
+					os.RemoveAll(dir)
+				}
+			}
+			if ctx.Err() != nil && len(failed) > 0 {
+				return
 			}
 		}
 	}
@@ -452,12 +494,12 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 		}
 		do("volumes", volumes, e.restoreVolume)
 	}
-	do("sqlite", sqlites, e.restoreSQLite)
+	doSQLite("sqlite", sqlites)
 	if !opts.FilesOnly {
 		// 10. networks / containers
 		step("docker create", func() error { return e.createDocker(ctx) })
 		do("anonymous volumes", anonymous, e.restoreVolume)
-		do("anonymous sqlite", anonymousSQLites, e.restoreSQLite)
+		doSQLite("anonymous sqlite", anonymousSQLites)
 		step("container mounts", func() error { return e.verifyMounts(ctx) })
 		redis := byKind(model.KindRedis)
 		databases := byKind(model.KindPostgresGlobals, model.KindMySQLUsers, model.KindPostgres, model.KindMongo, model.KindMySQL)
@@ -606,9 +648,19 @@ func (e *Engine) preflight(ctx context.Context, srcs []model.SourceResult) error
 	// of one Stat - and therefore one rclone process - per archive. On a slow
 	// backend (crypt over a cloud drive) the per-archive form turns a dry run
 	// into a multi-minute wait.
-	sizes := e.remoteSizes(ctx, len(srcs))
-	for _, r := range srcs {
-		need = max(need, tmpBytes(r))
+	archives := model.Archives(srcs)
+	sizes := e.remoteSizes(ctx, len(archives))
+	for _, group := range archives {
+		r := group[0]
+		if r.Archive.Member == nil {
+			need = max(need, tmpBytes(r))
+		} else {
+			var staged uint64
+			for _, item := range group {
+				staged += uint64(item.Archive.Member.Size)
+			}
+			need = max(need, staged)
+		}
 		size, ok := sizes[r.Archive.Path]
 		if !ok {
 			ent, err := e.RC.Stat(ctx, e.base+"/"+r.Archive.Path)
@@ -723,11 +775,18 @@ func (e *Engine) confirm() bool {
 func (e *Engine) plan(title string, srcs []model.SourceResult) {
 	e.pf("%s\n", title)
 	var total int64
+	for _, group := range model.Archives(srcs) {
+		total += group[0].Archive.Size
+	}
 	for _, r := range srcs {
-		total += r.Archive.Size
+		size := r.Archive.Size
 		mark := ""
+		if r.Archive.Member != nil {
+			size = r.Archive.Member.Size
+			mark = " [shared archive]"
+		}
 		if e.done[r.Source.ID] {
-			mark = " [already restored]"
+			mark += " [already restored]"
 		}
 		dest := r.Source.Path
 		if r.Source.Kind == model.KindVolume {
@@ -736,7 +795,7 @@ func (e *Engine) plan(title string, srcs []model.SourceResult) {
 		if model.IsDatabase(r.Source.Kind) {
 			dest = fmt.Sprintf("%s %s in container %s", r.Source.DBType, r.Source.DBName, r.Source.Container)
 		}
-		e.pf("  %-9s %-14s %10d B  -> %s%s\n", r.Source.Kind, r.Source.ID, r.Archive.Size, dest, mark)
+		e.pf("  %-9s %-14s %10d B  -> %s%s\n", r.Source.Kind, r.Source.ID, size, dest, mark)
 	}
 	e.pf("total download: %d MiB, one archive at a time\n", total>>20)
 	if e.opts.Root != "/" {
@@ -1133,7 +1192,15 @@ func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error 
 	if err != nil || files["database.sqlite"] == "" {
 		return fmt.Errorf("sqlite archive incomplete: %v", err)
 	}
-	if err := e.checkSQLite(ctx, r, files["database.sqlite"]); err != nil {
+	var meta backup.MetaDoc
+	if b, err := os.ReadFile(files["meta.json"]); err == nil {
+		_ = json.Unmarshal(b, &meta)
+	}
+	return e.installSQLite(ctx, r, files["database.sqlite"], meta.SQLiteMetadata)
+}
+
+func (e *Engine) installSQLite(ctx context.Context, r model.SourceResult, database string, meta model.SQLiteMetadata) error {
+	if err := e.checkSQLite(ctx, r, database); err != nil {
 		return err
 	}
 	target, err := e.openSQLiteTarget(ctx, r.Source)
@@ -1163,7 +1230,7 @@ func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error 
 			}
 		}
 		if _, err := target.dir.Lstat(name); err == nil && !replace {
-			if log == "" && sameDatabase(target.dir, name, files["database.sqlite"]) {
+			if log == "" && sameDatabase(target.dir, name, database) {
 				e.pf("  skip (already restored): %s\n", dest)
 			} else {
 				keep()
@@ -1176,7 +1243,7 @@ func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error 
 			return fmt.Errorf("%s belongs to a different database than the backup; move it away, or use --overwrite to delete it", filepath.Join(filepath.Dir(dest), log))
 		}
 	}
-	in, err := os.Open(files["database.sqlite"])
+	in, err := os.Open(database)
 	if err != nil {
 		return err
 	}
@@ -1190,10 +1257,6 @@ func (e *Engine) restoreSQLite(ctx context.Context, r model.SourceResult) error 
 	defer tmp.Close()
 	if _, err := io.Copy(tmp, in); err != nil {
 		return err
-	}
-	var meta backup.MetaDoc
-	if b, err := os.ReadFile(files["meta.json"]); err == nil {
-		_ = json.Unmarshal(b, &meta)
 	}
 	if meta.Mode != 0 {
 		// Only permission bits are applied: setuid, setgid and sticky bits from the

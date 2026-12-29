@@ -87,15 +87,20 @@ func (r *Runner) reportStatus(ctx context.Context, start time.Time, complete, pa
 			if s.State != model.StateUnsupported {
 				sqD++
 			}
-			if s.State == model.StateProtected {
-				sqB++
-			}
 		case model.KindProject:
 			proj++
 		}
+	}
+	// Discovery covers the host. Only sources selected for this run have
+	// outcomes: an unselected database in a partial backup did not fail.
+	for _, result := range m.Results {
+		s := result.Source
 		switch s.State {
 		case model.StateProtected:
 			prot++
+			if s.Kind == model.KindSQLite {
+				sqB++
+			}
 		case model.StateExcluded:
 			excl++
 		case model.StateUnsupported:
